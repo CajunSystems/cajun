@@ -44,7 +44,6 @@ public class ActorBuilder<Message> {
         this.system = system;
         this.handler = handler;
         this.handlerClass = handlerClass;
-        this.mailboxConfig = new ResizableMailboxConfig();
         // Don't set default ID here - will be generated at spawn time
     }
     
@@ -112,6 +111,7 @@ public class ActorBuilder<Message> {
     
     /**
      * Sets the mailbox configuration for the actor.
+     * If not specified, the actor uses the system's mailbox configuration.
      * 
      * @param mailboxConfig The mailbox configuration
      * @return This builder for method chaining
@@ -183,17 +183,12 @@ public class ActorBuilder<Message> {
                                            ? this.mailboxProvider
                                            : system.getMailboxProvider();
 
-        // Ensure mailboxConfig is initialized if not set, Actor constructor expects non-null or will use system default
-        ResizableMailboxConfig mbConfigToUse = (this.mailboxConfig != null)
-                                                ? this.mailboxConfig
-                                                : new ResizableMailboxConfig(); // Or pass null and let Actor constructor use system.getMailboxConfig()
-
         HandlerActor<Message> actor = new HandlerActor<>(
                 system,
                 finalId,            // Use generated ID
                 handler,
                 backpressureConfig, // Can be null, Actor constructor handles it
-                mbConfigToUse,      // Pass potentially defaulted ResizableMailboxConfig
+                mailboxConfig,      // Null means: use the system's MailboxConfig
                 tpfToUse,           // Pass effective ThreadPoolFactory
                 mpToUse             // Pass effective MailboxProvider
         );

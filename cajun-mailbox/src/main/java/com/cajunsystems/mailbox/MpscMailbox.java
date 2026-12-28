@@ -2,6 +2,7 @@ package com.cajunsystems.mailbox;
 
 import org.jctools.queues.MpscUnboundedArrayQueue;
 
+import java.lang.invoke.VarHandle;
 import java.util.Collection;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
@@ -241,6 +242,9 @@ public class MpscMailbox<T> implements Mailbox<T> {
      * Only acquires lock if threads are actually waiting to preserve lock-free performance.
      */
     private void signalNotEmpty() {
+        // The enqueue must be visible before the flag is read. Otherwise the consumer could set the
+        // flag, find the queue empty and park, while we still see the flag unset: a lost wakeup.
+        VarHandle.fullFence();
         // Check volatile flag first - avoids lock acquisition on hot path
         if (hasWaitingConsumers) {
             lock.lock();

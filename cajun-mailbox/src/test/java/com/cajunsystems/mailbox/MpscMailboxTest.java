@@ -592,8 +592,28 @@ class MpscMailboxTest {
         producers.shutdown();
         producers.awaitTermination(1, TimeUnit.SECONDS);
     }
+
+    @Test
+    @org.junit.jupiter.api.Timeout(30)
+    void offerAlwaysWakesParkedConsumer() throws Exception {
+        // Each message is sent only after the last was consumed, so the consumer keeps parking.
+        // take() has no timeout to hide a lost wakeup: one would hang this test.
+        MpscMailbox<Integer> requests = new MpscMailbox<>();
+        MpscMailbox<Integer> replies = new MpscMailbox<>();
+        int rounds = 50_000;
+        Thread consumer = Thread.ofVirtual().start(() -> {
+            try {
+                for (int i = 0; i < rounds; i++) {
+                    replies.offer(requests.take());
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        for (int i = 0; i < rounds; i++) {
+            requests.offer(i);
+            assertEquals(i, replies.take());
+        }
+        consumer.join();
+    }
 }
-
-
-
-

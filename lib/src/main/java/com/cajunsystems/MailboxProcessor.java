@@ -5,8 +5,7 @@ import com.cajunsystems.config.ThreadPoolFactory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.ArrayList;
-import java.util.List;
+import java.util.ArrayDeque;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
@@ -20,20 +19,38 @@ import java.util.function.BiConsumer;
 public class MailboxProcessor<T> {
     private static final Logger logger = LoggerFactory.getLogger(Actor.class);
 
-    // Performance tuning: reduced from 100ms to 1ms for lower latency
-    private static final long POLL_TIMEOUT_MS = 1;
+    /** How long a sender waits for space in a full mailbox before {@link #tell} throws. */
+    static final long DEFAULT_SEND_TIMEOUT_MS = 30_000;
+
+    /** How often a sender waiting for space re-checks whether the actor has been stopped. */
+    private static final long SEND_WAIT_SLICE_MS = 100;
 
     private final String actorId;
     private final Mailbox<T> mailbox;
     private final int batchSize;
-    private final List<T> batchBuffer;
     private final BiConsumer<T, Throwable> exceptionHandler;
     private final ActorLifecycle<T> lifecycle;
     private final ThreadPoolFactory threadPoolFactory;
 
     private volatile boolean running = false;
     private volatile boolean restartRequested = false;
+    // Set by a full stop(), cleared by start(); releases senders waiting for space
+    private volatile boolean stopped = false;
+    // The thread that owns the mailbox loop. A loop that finds it is no longer the owner exits,
+    // so an actor stopped and restarted from inside its own handler never has two loops.
     private volatile Thread thread;
+    // The thread running preStart(), before the loop thread exists
+    private volatile Thread startingThread;
+
+    // Both deques are touched only by the owning (or starting) thread, and are handed to the next
+    // owner by Thread.start().
+    // Messages taken from the mailbox but not yet processed; survives a restart.
+    private volatile ArrayDeque<T> batch;
+    // Messages the actor sent to itself while its mailbox was full. The actor cannot wait for
+    // space that only it can free, so they are kept here until they fit in the mailbox.
+    private volatile ArrayDeque<T> selfOverflow = new ArrayDeque<>(0);
+
+    private long sendTimeoutMs = DEFAULT_SEND_TIMEOUT_MS;
     private volatile CountDownLatch readyLatch;
     private Runnable restartCallback;
 
@@ -75,7 +92,7 @@ public class MailboxProcessor<T> {
         this.actorId = actorId;
         this.mailbox = mailbox;
         this.batchSize = batchSize;
-        this.batchBuffer = new ArrayList<>(batchSize);
+        this.batch = new ArrayDeque<>(batchSize);
         this.exceptionHandler = exceptionHandler;
         this.lifecycle = lifecycle;
         this.threadPoolFactory = threadPoolFactory;
@@ -92,22 +109,25 @@ public class MailboxProcessor<T> {
             return;
         }
         running = true;
+        stopped = false;
         logger.info("Starting actor {} mailbox", actorId);
-        lifecycle.preStart();
-        
+        startingThread = Thread.currentThread();
+        try {
+            lifecycle.preStart();
+        } finally {
+            startingThread = null;
+        }
+
         // Create a latch to signal when the actor thread is actually running
         readyLatch = new CountDownLatch(1);
 
-        if (threadPoolFactory != null) {
-            // Use the configured thread pool factory to create a thread
-            thread = threadPoolFactory.createThreadFactory(actorId).newThread(this::processMailboxLoop);
-            thread.start();
-        } else {
-            // Fall back to virtual threads (default behavior)
-            thread = Thread.ofVirtual()
-                    .name("actor-" + actorId)
-                    .start(this::processMailboxLoop);
-        }
+        // Use the configured thread pool factory, or fall back to virtual threads (default behavior)
+        Thread loopThread = threadPoolFactory != null
+                ? threadPoolFactory.createThreadFactory(actorId).newThread(this::processMailboxLoop)
+                : Thread.ofVirtual().name("actor-" + actorId).unstarted(this::processMailboxLoop);
+        // Publish the owner before the loop runs: the loop checks it on every iteration
+        thread = loopThread;
+        loopThread.start();
 
         // Wait for the actor thread to signal it's ready (with a timeout to avoid hanging)
         try {
@@ -139,29 +159,116 @@ public class MailboxProcessor<T> {
         running = false;
         logger.debug("Stopping actor {} mailbox (clearMailbox={})", actorId, clearMailbox);
         if (clearMailbox) {
+            stopped = true;
             mailbox.clear();
         }
         // Only interrupt and join if we're NOT on the mailbox thread itself
         // (during restart, we're called from within the mailbox thread)
-        if (thread != null && Thread.currentThread() != thread) {
-            thread.interrupt();
+        Thread loopThread = thread;
+        boolean onLoopThread = Thread.currentThread() == loopThread;
+        if (loopThread != null && !onLoopThread) {
+            loopThread.interrupt();
             try {
-                thread.join(TimeUnit.SECONDS.toMillis(1));
+                loopThread.join(TimeUnit.SECONDS.toMillis(1));
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
+        }
+        if (clearMailbox) {
+            // Replaced, not cleared: a handler that outlived the join may still be using the old one
+            selfOverflow = new ArrayDeque<>(0);
+            if (!onLoopThread) {
+                batch = new ArrayDeque<>(batchSize);
+            }
+            // else: the actor is stopping itself. If a supervisor restarts it, the messages it had
+            // already taken from the mailbox are still processed.
         }
         thread = null;
         lifecycle.postStop();
     }
 
     /**
-     * Delivers a message to the mailbox.
+     * Delivers a message to the mailbox, waiting for space if it is full.
+     * <p>
+     * A message is never discarded without the sender or the log saying so:
+     * <ul>
+     *   <li>If the mailbox is full, the caller waits until the actor makes room. If there is still
+     *       no room after 30 seconds, or the caller is interrupted, this method throws.</li>
+     *   <li>A message an actor sends to itself never waits, because only that actor can make
+     *       room. It is queued behind the messages already in the mailbox.</li>
+     *   <li>If the actor is stopped while the caller waits, the message is dropped with a warning,
+     *       like any message to an actor that no longer exists.</li>
+     * </ul>
      *
      * @param message The message to enqueue
+     * @throws MailboxFullException if the message could not be enqueued
      */
     public void tell(T message) {
-        mailbox.offer(message);
+        tell(message, sendTimeoutMs);
+    }
+
+    /**
+     * As {@link #tell(Object)}, with a limit on how long to wait for space.
+     */
+    void tell(T message, long timeoutMs) {
+        if (isActorThread()) {
+            // Keep the actor's messages to itself in order: queue behind any that are waiting
+            if (!selfOverflow.isEmpty() || !mailbox.offer(message)) {
+                selfOverflow.add(message);
+            }
+            return;
+        }
+        if (!mailbox.offer(message)) {
+            waitForSpace(message, Math.min(timeoutMs, sendTimeoutMs));
+        }
+    }
+
+    /**
+     * Delivers a message only if the mailbox has room for it now.
+     *
+     * @return true if the message was enqueued, false if the mailbox is full
+     */
+    boolean offer(T message) {
+        return mailbox.offer(message);
+    }
+
+    private void waitForSpace(T message, long timeoutMs) {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        try {
+            do {
+                if (stopped) {
+                    logger.warn("Dropped message to actor {}: actor stopped while its mailbox was full", actorId);
+                    return;
+                }
+                if (mailbox.offer(message, Math.min(SEND_WAIT_SLICE_MS, timeoutMs), TimeUnit.MILLISECONDS)) {
+                    return;
+                }
+            } while (System.nanoTime() - deadline < 0);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw sendFailed("the sender was interrupted while waiting for space");
+        }
+        throw sendFailed("no space after " + timeoutMs + " ms");
+    }
+
+    private MailboxFullException sendFailed(String reason) {
+        MailboxFullException e = new MailboxFullException(actorId, reason);
+        // Logged as well as thrown: some callers (e.g. scheduled sends) have nobody to throw to
+        logger.error(e.getMessage());
+        return e;
+    }
+
+    /**
+     * Returns true if the caller is the thread that drains (or is about to start) this mailbox.
+     */
+    private boolean isActorThread() {
+        Thread current = Thread.currentThread();
+        return current == thread || current == startingThread;
+    }
+
+    /** Overrides how long senders wait for space; for tests. */
+    void setSendTimeoutMs(long sendTimeoutMs) {
+        this.sendTimeoutMs = sendTimeoutMs;
     }
 
     /**
@@ -175,7 +282,7 @@ public class MailboxProcessor<T> {
      * Gets the current number of messages in the mailbox.
      */
     public int getCurrentSize() {
-        return mailbox.size();
+        return mailbox.size() + selfOverflow.size();
     }
 
     /**
@@ -187,7 +294,8 @@ public class MailboxProcessor<T> {
 
     /**
      * Requests a restart of the actor. The restart will happen after the current batch completes.
-     * This avoids ConcurrentModificationException during batch processing.
+     * Must be called from the actor's own thread (i.e. while it handles a message): an idle actor
+     * is parked on its mailbox and would not notice the request until its next message.
      *
      * @param callback The callback to execute for the restart (typically stop + start)
      */
@@ -226,7 +334,7 @@ public class MailboxProcessor<T> {
         boolean shouldRestart = false;
         Runnable pendingRestart = null;
 
-        while (running) {
+        while (isLoopActive()) {
             // Check if restart was requested before starting a new batch
             if (restartRequested) {
                 shouldRestart = true;
@@ -236,49 +344,32 @@ public class MailboxProcessor<T> {
                 running = false;
                 break;
             }
-            
+
             try {
-                batchBuffer.clear();
-                // Performance fix: reduced timeout from 100ms to 1ms for lower latency
-                T first = mailbox.poll(POLL_TIMEOUT_MS, TimeUnit.MILLISECONDS);
-                if (first == null) {
-                    // No messages available - virtual threads park efficiently
-                    // Removed Thread.yield() - unnecessary with virtual threads
-                    continue;
-                }
-                batchBuffer.add(first);
-                if (batchSize > 1) {
-                    mailbox.drainTo(batchBuffer, batchSize - 1);
-                }
-                int processedCount = 0;
-                for (T msg : batchBuffer) {
-                    if (!running) break;
-                    if (restartRequested) {
-                        // Return unprocessed messages back to the mailbox
-                        // Note: Messages are returned in reverse order to preserve original order
-                        for (int i = batchBuffer.size() - 1; i >= processedCount; i--) {
-                            T unprocessedMsg = batchBuffer.get(i);
-                            try {
-                                // Use put() to block if mailbox is full, ensuring no message loss
-                                mailbox.put(unprocessedMsg);
-                            } catch (InterruptedException e) {
-                                logger.error("Actor {} interrupted while returning message to mailbox during restart: {}", 
-                                    actorId, unprocessedMsg, e);
-                                Thread.currentThread().interrupt();
-                                break;
-                            }
-                        }
-                        break;
+                if (batch.isEmpty()) {
+                    moveSelfOverflowToMailbox();
+                    // Park until a message arrives; stop() interrupts. Never park while
+                    // self-sent messages are still waiting to be moved.
+                    T first = selfOverflow.isEmpty() ? mailbox.take() : mailbox.poll();
+                    if (first == null) {
+                        continue;
                     }
+                    batch.add(first);
+                    if (batchSize > 1) {
+                        mailbox.drainTo(batch, batchSize - 1);
+                    }
+                    moveSelfOverflowToMailbox();
+                }
+                // Each message leaves the batch before it is handled. Whatever is left when the
+                // loop ends early is picked up, in order, by the loop of the restarted actor.
+                while (isLoopActive() && !restartRequested && !batch.isEmpty()) {
+                    T msg = batch.poll();
                     try {
                         lifecycle.receive(msg);
-                        processedCount++;
                     } catch (Throwable e) {
                         logger.error("Actor {} error processing message: {}", actorId, msg, e);
+                        // The Supervisor handles reprocessing via its shouldReprocess flag
                         exceptionHandler.accept(msg, e);
-                        // Increment processedCount to avoid re-adding failed message to mailbox
-                        // The Supervisor will handle reprocessing via shouldReprocess flag
-                        processedCount++;
                     }
                 }
             } catch (InterruptedException e) {
@@ -287,10 +378,21 @@ public class MailboxProcessor<T> {
                 break;
             }
         }
-        
+
         // Execute restart after loop exits cleanly
         if (shouldRestart && pendingRestart != null) {
             pendingRestart.run();
+        }
+    }
+
+    private boolean isLoopActive() {
+        return running && Thread.currentThread() == thread;
+    }
+
+    private void moveSelfOverflowToMailbox() {
+        ArrayDeque<T> overflow = selfOverflow;
+        while (!overflow.isEmpty() && mailbox.offer(overflow.peek())) {
+            overflow.poll();
         }
     }
 }

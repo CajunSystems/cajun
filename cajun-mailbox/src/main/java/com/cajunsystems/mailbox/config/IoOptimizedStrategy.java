@@ -7,17 +7,17 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Mailbox creation strategy optimized for I/O-bound workloads.
- * Uses LinkedMailbox with larger capacity for better throughput.
+ * Uses LinkedMailbox bounded to the configured maximum capacity
+ * ({@link MailboxConfig#DEFAULT_MAX_CAPACITY} unless overridden).
  *
  * @param <M> The message type
  */
 public class IoOptimizedStrategy<M> implements MailboxCreationStrategy<M> {
     private static final Logger logger = LoggerFactory.getLogger(IoOptimizedStrategy.class);
-    private static final int DEFAULT_CAPACITY = 10000;
 
     @Override
     public Mailbox<M> createMailbox(MailboxConfig config) {
-        int capacity = Math.max(config.getMaxCapacity(), DEFAULT_CAPACITY);
+        int capacity = config.getMaxCapacity();
         logger.debug("Creating LinkedMailbox for IO_BOUND workload with capacity: {}", capacity);
         return new LinkedMailbox<>(capacity);
     }

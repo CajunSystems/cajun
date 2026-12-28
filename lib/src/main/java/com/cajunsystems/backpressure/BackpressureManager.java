@@ -100,6 +100,10 @@ public class BackpressureManager<T> {
             this.config = config;
         }
 
+        if (this.config.getStrategy() != null) {
+            this.strategy = this.config.getStrategy();
+        }
+
         // Set thresholds from config
         float highWatermark = this.config.getHighWatermark();
         float lowWatermark = this.config.getLowWatermark();

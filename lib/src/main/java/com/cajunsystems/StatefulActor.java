@@ -151,7 +151,7 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
      * @param backpressureConfig The backpressure configuration, or null to disable backpressure
      */
     protected StatefulActor(ActorSystem system, State initialState, BackpressureConfig backpressureConfig) {
-        this(system, initialState, backpressureConfig, new ResizableMailboxConfig());
+        this(system, initialState, backpressureConfig, (ResizableMailboxConfig) null); // null: use the system's MailboxConfig
     }
     
     /**
@@ -194,7 +194,7 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
      * @param initialState The initial state of the actor
      */
     protected StatefulActor(ActorSystem system, String actorId, State initialState) {
-        this(system, actorId, initialState, null, new ResizableMailboxConfig());
+        this(system, actorId, initialState, null, (ResizableMailboxConfig) null); // null: use the system's MailboxConfig
     }
     
     /**
@@ -206,7 +206,7 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
      * @param backpressureConfig The backpressure configuration, or null to disable backpressure
      */
     protected StatefulActor(ActorSystem system, String actorId, State initialState, BackpressureConfig backpressureConfig) {
-        this(system, actorId, initialState, backpressureConfig, new ResizableMailboxConfig());
+        this(system, actorId, initialState, backpressureConfig, (ResizableMailboxConfig) null); // null: use the system's MailboxConfig
     }
     
     /**
@@ -368,7 +368,7 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
     protected StatefulActor(ActorSystem system, String actorId, State initialState, 
                          BatchedMessageJournal<Message> messageJournal,
                          SnapshotStore<State> snapshotStore) {
-        super(system, actorId, null, new ResizableMailboxConfig());
+        super(system, actorId, null, (ResizableMailboxConfig) null); // null: use the system's MailboxConfig
         this.persistenceProvider = PersistenceProviderRegistry.getInstance().getDefaultProvider();
         this.initialState = initialState;
         this.messageJournal = messageJournal;

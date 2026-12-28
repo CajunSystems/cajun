@@ -119,9 +119,19 @@ When using `ThreadPoolFactory.optimizeFor()`, Cajun automatically selects:
 
 | Workload Type | Default Mailbox | Capacity | Rationale |
 |---------------|-----------------|----------|-----------|
-| **IO_BOUND** | LinkedMailbox | 10,000 | Large buffer for bursty I/O |
+| **IO_BOUND** | LinkedMailbox | `MailboxConfig` max (default 10,000) | Large buffer for bursty I/O |
 | **CPU_BOUND** | MpscMailbox | Unbounded | Highest throughput |
-| **MIXED** | LinkedMailbox | User-defined | Balanced |
+| **MIXED** | LinkedMailbox | `MailboxConfig` max (default 10,000) | Balanced |
+
+The size comes from the actor's `withMailboxConfig(...)` or, if not set, from the `MailboxConfig`
+given to the `ActorSystem`.
+
+### When a mailbox is full
+
+`tell` waits until the actor makes room. After 30 seconds without room it throws
+`MailboxFullException`. An actor sending to itself never waits; the message is queued behind those
+already in its mailbox. `ask` waits no longer than its own timeout. To drop messages instead,
+configure the actor with the `DROP_NEW` or `DROP_OLDEST` backpressure strategy.
 
 ---
 
@@ -201,7 +211,8 @@ public class MyCustomMailbox<T> implements Mailbox<T> {
         // Your implementation
     }
 
-    // ... implement all methods
+    // ... implement all methods. Actors park in take(), so it must wake on offer()
+    // and throw InterruptedException when interrupted.
 }
 
 // Usage

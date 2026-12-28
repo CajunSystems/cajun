@@ -218,7 +218,7 @@ public abstract class Actor<Message> {
         this.pid = new Pid(this.actorId, system);
         
         // Initialize per-actor logger with actor ID context
-        this.actorLogger = LoggerFactory.getLogger(this.getClass().getName() + "." + this.actorId);
+        this.actorLogger = new ActorLogger(this.getClass(), this.actorId);
 
         // Use provided instances or fallback to system's defaults if they are null (though system should pass non-null)
         ThreadPoolFactory effectiveTpf = (threadPoolFactory != null) ? threadPoolFactory : system.getThreadPoolFactory();
@@ -456,8 +456,41 @@ public abstract class Actor<Message> {
         return system;
     }
 
+    /**
+     * Sends a message to this actor.
+     * <p>
+     * If the mailbox is full, the actor's backpressure strategy decides: {@code DROP_NEW} discards
+     * this message and {@code DROP_OLDEST} discards the oldest one. Otherwise (including when no
+     * backpressure is configured) the caller waits for space. See {@link MailboxProcessor#tell}.
+     *
+     * @param message The message to send
+     * @throws MailboxFullException if the mailbox stays full for too long, or the caller is
+     *                              interrupted while waiting
+     */
     public void tell(Message message) {
-        mailboxProcessor.tell(message);
+        tell(message, Long.MAX_VALUE);
+    }
+
+    /**
+     * As {@link #tell(Object)}, with a limit on how long to wait for space.
+     */
+    void tell(Message message, long maxWaitMs) {
+        BackpressureStrategy strategy = backpressureManager != null && backpressureManager.isEnabled()
+                ? backpressureManager.getStrategy()
+                : BackpressureStrategy.BLOCK;
+        switch (strategy) {
+            case DROP_NEW -> {
+                if (!mailboxProcessor.offer(message)) {
+                    logger.debug("Actor {} mailbox full, dropped new message", actorId);
+                }
+            }
+            case DROP_OLDEST -> {
+                while (!mailboxProcessor.offer(message)) {
+                    mailboxProcessor.dropOldestMessage();
+                }
+            }
+            default -> mailboxProcessor.tell(message, maxWaitMs);
+        }
 
         // Update metrics if backpressure is enabled
         if (backpressureManager != null) {
@@ -465,6 +498,13 @@ public abstract class Actor<Message> {
         }
     }
     
+    /**
+     * Returns true if a message sent now would find the mailbox full.
+     */
+    boolean isMailboxFull() {
+        return mailboxProcessor.getRemainingCapacity() <= 0;
+    }
+
     /**
      * Sets the sender context for the current message.
      * Used internally by the ask pattern to track the request ID for response routing.
@@ -527,7 +567,8 @@ public abstract class Actor<Message> {
     
     /**
      * Gets a logger for this actor with the actor ID as context.
-     * This provides consistent logging output across all actors.
+     * This provides consistent logging output across all actors: messages go to the logger of the
+     * actor's class, prefixed with the actor ID.
      * 
      * @return A logger instance configured for this actor
      */

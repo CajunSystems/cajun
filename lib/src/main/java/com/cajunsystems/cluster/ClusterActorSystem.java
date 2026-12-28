@@ -317,7 +317,7 @@ public class ClusterActorSystem extends ActorSystem {
                               DeliveryGuarantee deliveryGuarantee) {
         // For delayed messages, we schedule them locally and handle routing when the delay expires
         scheduler.schedule(() -> {
-            routeMessage(actorId, message, deliveryGuarantee);
+            deliverFromTimer(actorId, () -> routeMessage(actorId, message, deliveryGuarantee));
         }, delay, timeUnit);
     }
 
