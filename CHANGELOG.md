@@ -9,12 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **`tell` silently dropped messages once a mailbox was full** (10,000 waiting by default). The
-  sender now waits for space. After 30 seconds without space, or if interrupted, `tell` throws the
-  new `MailboxFullException`. Actors sending to themselves never wait, `ask` waits no longer than
-  its own timeout, and delayed sends do not hold up other timers. Actors configured with
-  `DROP_NEW` or `DROP_OLDEST` still drop.
+- **`tell` silently dropped messages once a mailbox was full** (10,000 waiting by default). A
+  sender outside the actor system now waits for space. After 30 seconds without space, or if
+  interrupted, `tell` throws the new `MailboxFullException`; `ask` waits no longer than its own
+  timeout. Messages sent by actors and delayed messages never wait: they are queued beyond the
+  mailbox's limit, so actors cannot deadlock on each other. Actors configured with `DROP_NEW` or
+  `DROP_OLDEST` still drop.
+- **`tellWithOptions` returned `true` for messages dropped by a full mailbox.** It now returns
+  `false`, within the timeout given in its options.
 - **`BackpressureConfig.setStrategy` was ignored** when passed at spawn; every actor used `BLOCK`.
+  Custom handlers in the config were ignored too. `configureBackpressure` now changes only the
+  settings it is given, instead of resetting the others to their defaults.
+- **`MpscMailbox` could lose or duplicate messages** when a sender dropped the oldest message, or
+  the actor was stopped, while the actor was reading.
 - **The actor system's `MailboxConfig` was ignored** by `actorOf`/`statefulActorOf`, and sizes
   below 10,000 were raised to 10,000 for `IO_BOUND` (default) actors. `CPU_BOUND` actors use
   `MpscMailbox`, which remains unbounded.

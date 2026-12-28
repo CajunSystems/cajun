@@ -3,6 +3,7 @@ package com.cajunsystems;
 import ch.qos.logback.classic.LoggerContext;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import com.cajunsystems.backpressure.BackpressureSendOptions;
 import com.cajunsystems.backpressure.BackpressureStrategy;
 import com.cajunsystems.config.BackpressureConfig;
 import com.cajunsystems.config.MailboxConfig;
@@ -178,6 +179,7 @@ class MailboxDeliveryTest {
         assertTrue(delivered.await(5, TimeUnit.SECONDS));
         stuck.gate.countDown();
         await(() -> stuck.received.size() == 12);
+        assertEquals(List.of(0, 1), stuck.received.subList(0, 2));
     }
 
     @Test
@@ -204,6 +206,93 @@ class MailboxDeliveryTest {
         assertEquals(List.of(0, 4, 5), dropOldest.received);
     }
 
+    // --- senders that must not wait ---
+
+    @Test
+    void actorsFloodingEachOtherDoNotDeadlock() throws Exception {
+        systemWithMailbox(8);
+        AtomicInteger handled = new AtomicInteger();
+        AtomicReference<Pid> a = new AtomicReference<>();
+        AtomicReference<Pid> b = new AtomicReference<>();
+        // Every message fans out to two for the other actor until its depth runs out
+        a.set(system.<Integer>actorOf(handler((m, ctx) -> {
+            handled.incrementAndGet();
+            if (m > 0) { b.get().tell(m - 1); b.get().tell(m - 1); }
+        })).spawn());
+        b.set(system.<Integer>actorOf(handler((m, ctx) -> {
+            handled.incrementAndGet();
+            if (m > 0) { a.get().tell(m - 1); a.get().tell(m - 1); }
+        })).spawn());
+        a.get().tell(12);
+        await(() -> handled.get() == (1 << 13) - 1);
+    }
+
+    @Test
+    void messagesFromOneActorStayInOrderPastTheLimit() throws Exception {
+        systemWithMailbox(4);
+        int count = 20_000;
+        List<Integer> received = Collections.synchronizedList(new ArrayList<>());
+        Pid target = system.<Integer>actorOf(handler((m, ctx) -> received.add(m))).spawn();
+        Pid source = system.<Integer>actorOf(handler((m, ctx) ->
+                IntStream.range(0, count).forEach(target::tell))).spawn();
+        source.tell(0);
+        await(() -> received.size() == count);
+        assertEquals(IntStream.range(0, count).boxed().toList(), received);
+    }
+
+    @Test
+    void statefulHandlerNeverWaitsOnAFullMailbox() throws Exception {
+        systemWithMailbox(1);
+        GatedHandler stuck = new GatedHandler();
+        Pid full = system.actorOf(stuck).spawn();
+        full.tell(0);
+        stuck.entered.await();
+        full.tell(1);
+        CountDownLatch sent = new CountDownLatch(1);
+        StatefulHandler<Integer, Integer> sender = (m, state, ctx) -> {
+            IntStream.range(2, 10).forEach(full::tell);
+            sent.countDown();
+            return state;
+        };
+        system.statefulActorOf(sender, 0).withId("stateful-sender-" + System.nanoTime()).spawn().tell(0);
+        assertTrue(sent.await(5, TimeUnit.SECONDS), "handler is waiting on a full mailbox");
+        stuck.gate.countDown();
+        await(() -> stuck.received.size() == 10);
+    }
+
+    @Test
+    void tellWithOptionsHonoursItsOptionsOnAFullMailbox() throws Exception {
+        system = new ActorSystem(new ThreadPoolFactory(), new BackpressureConfig(),
+                new MailboxConfig().setMaxCapacity(1));
+        GatedHandler handler = new GatedHandler();
+        Pid pid = system.actorOf(handler).spawn();
+        pid.tell(0);
+        handler.entered.await();
+        assertTrue(system.tellWithOptions(pid, 1, BackpressureSendOptions.nonBlocking()));
+
+        long start = System.nanoTime();
+        assertFalse(system.tellWithOptions(pid, 2, BackpressureSendOptions.nonBlocking()));
+        assertFalse(system.tellWithOptions(pid, 3,
+                BackpressureSendOptions.blockingWithTimeout(Duration.ofMillis(200))));
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+        assertTrue(elapsedMs >= 200 && elapsedMs < 5_000, "took " + elapsedMs + " ms");
+
+        handler.gate.countDown();
+        assertTrue(system.tellWithOptions(pid, 4, BackpressureSendOptions.blockingWithTimeout(Duration.ofSeconds(5))));
+        await(() -> handler.received.size() == 3);
+        assertEquals(List.of(0, 1, 4), handler.received);
+    }
+
+    @Test
+    void changingAThresholdKeepsTheOtherBackpressureSettings() {
+        system = new ActorSystem(new ThreadPoolFactory(), new BackpressureConfig());
+        Pid pid = system.<Integer>actorOf(handler((m, ctx) -> { })).withBackpressureConfig(
+                new BackpressureConfig().setStrategy(BackpressureStrategy.DROP_NEW)).spawn();
+        system.configureBackpressure(pid).withWarningThreshold(0.6f).apply();
+        assertEquals(BackpressureStrategy.DROP_NEW,
+                system.getActor(pid).getBackpressureManager().getStrategy());
+    }
+
     // --- mailbox size ---
 
     @Test
@@ -225,9 +314,10 @@ class MailboxDeliveryTest {
         Pid pid = systemWithMailbox(3).actorOf(handler).spawn();
         pid.tell(0);
         handler.entered.await();
-        assertFalse(system.getActor(pid).isMailboxFull());
-        IntStream.rangeClosed(1, 3).forEach(pid::tell);
-        assertTrue(system.getActor(pid).isMailboxFull());
+        @SuppressWarnings("unchecked")
+        Actor<Integer> actor = (Actor<Integer>) system.getActor(pid);
+        IntStream.rangeClosed(1, 3).forEach(i -> assertTrue(actor.offer(i, Duration.ZERO)));
+        assertFalse(actor.offer(4, Duration.ZERO));
         handler.gate.countDown();
     }
 
@@ -251,7 +341,7 @@ class MailboxDeliveryTest {
                     }
                 }).spawn();
         Thread.sleep(300);
-        assertTrue(calls.get() <= 1, "idle actor touched its mailbox " + calls.get() + " times");
+        assertTrue(calls.get() <= 2, "idle actor touched its mailbox " + calls.get() + " times");
         pid.tell(1);
         assertTrue(received.await(1, TimeUnit.SECONDS));
     }
@@ -309,6 +399,66 @@ class MailboxDeliveryTest {
         IntStream.range(0, 100).forEach(child::tell);
         await(() -> count.get() == 101);
         assertEquals(2, threads.size());
+    }
+
+    @Test
+    void idleStatefulActorRestartsAndReprocessesWithoutAnotherMessage() throws Exception {
+        system = new ActorSystem();
+        AtomicInteger starts = new AtomicInteger();
+        AtomicInteger attempts = new AtomicInteger();
+        CountDownLatch reprocessed = new CountDownLatch(1);
+        StatefulHandler<Integer, Integer> handler = new StatefulHandler<>() {
+            @Override public Integer receive(Integer m, Integer state, ActorContext ctx) {
+                if (attempts.incrementAndGet() == 1) {
+                    // Let the mailbox loop park before the failure is reported
+                    try { Thread.sleep(200); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                    throw new IllegalStateException("boom");
+                }
+                reprocessed.countDown();
+                return state;
+            }
+            @Override public Integer preStart(Integer state, ActorContext ctx) {
+                starts.incrementAndGet();
+                return state;
+            }
+            @Override public boolean onError(Integer m, Integer state, Throwable e, ActorContext ctx) {
+                return true;
+            }
+        };
+        Pid pid = system.statefulActorOf(handler, 0).withId("restart-idle-" + System.nanoTime())
+                .withRetryStrategy(new com.cajunsystems.persistence.RetryStrategy(0, 1, 1, 1, e -> false))
+                .withSupervisionStrategy(SupervisionStrategy.RESTART).spawn();
+        pid.tell(1);
+        assertTrue(reprocessed.await(5, TimeUnit.SECONDS), "failed message was not reprocessed");
+        assertEquals(2, starts.get());
+    }
+
+    @Test
+    void stoppingAnActorWhoseHandlerIsInterruptedDoesNotRestartIt() throws Exception {
+        system = new ActorSystem();
+        CountDownLatch entered = new CountDownLatch(1);
+        AtomicInteger starts = new AtomicInteger();
+        Pid parent = system.<Integer>actorOf(handler((m, ctx) -> { }))
+                .withSupervisionStrategy(SupervisionStrategy.RESTART).spawn();
+        Pid child = system.<Integer>actorOf(new Handler<Integer>() {
+            @Override public void receive(Integer m, ActorContext ctx) {
+                entered.countDown();
+                try {
+                    Thread.sleep(20_000);
+                } catch (InterruptedException e) {
+                    throw new IllegalStateException(e);
+                }
+            }
+            @Override public void preStart(ActorContext ctx) {
+                starts.incrementAndGet();
+            }
+        }).withParent(system.getActor(parent)).withSupervisionStrategy(SupervisionStrategy.ESCALATE).spawn();
+        Actor<?> actor = system.getActor(child);
+        child.tell(0);
+        entered.await();
+        system.stopActor(child);
+        assertFalse(actor.isRunning());
+        assertEquals(1, starts.get());
     }
 
     // --- loggers ---

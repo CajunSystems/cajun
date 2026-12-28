@@ -36,6 +36,9 @@ public class MpscMailbox<T> implements Mailbox<T> {
     private final ReentrantLock lock;
     private final Condition notEmpty;
     private final int initialCapacity;
+    // The queue allows one consumer at a time. That is normally the actor, but dropping the oldest
+    // message and stopping the actor also remove messages, from other threads.
+    private final ReentrantLock consumerLock = new ReentrantLock();
     private volatile boolean hasWaitingConsumers = false;
 
     // Memory pressure monitoring (optional)
@@ -106,13 +109,13 @@ public class MpscMailbox<T> implements Mailbox<T> {
 
     @Override
     public T poll() {
-        return queue.poll();
+        return pollQueue();
     }
 
     @Override
     public T poll(long timeout, TimeUnit unit) throws InterruptedException {
         // Fast path: try non-blocking poll first
-        T message = queue.poll();
+        T message = pollQueue();
         if (message != null) {
             return message;
         }
@@ -126,7 +129,7 @@ public class MpscMailbox<T> implements Mailbox<T> {
         lock.lock();
         try {
             // Double-check after acquiring lock
-            message = queue.poll();
+            message = pollQueue();
             if (message != null) {
                 return message;
             }
@@ -137,7 +140,7 @@ public class MpscMailbox<T> implements Mailbox<T> {
             // Wait for signal or timeout
             long deadline = System.nanoTime() + nanos;
             while (nanos > 0) {
-                message = queue.poll();
+                message = pollQueue();
                 if (message != null) {
                     return message;
                 }
@@ -145,7 +148,7 @@ public class MpscMailbox<T> implements Mailbox<T> {
                 nanos = notEmpty.awaitNanos(nanos);
 
                 // Check again after waking up
-                message = queue.poll();
+                message = pollQueue();
                 if (message != null) {
                     return message;
                 }
@@ -165,7 +168,7 @@ public class MpscMailbox<T> implements Mailbox<T> {
     @Override
     public T take() throws InterruptedException {
         // Fast path: try non-blocking poll first
-        T message = queue.poll();
+        T message = pollQueue();
         if (message != null) {
             return message;
         }
@@ -177,7 +180,7 @@ public class MpscMailbox<T> implements Mailbox<T> {
             hasWaitingConsumers = true;
 
             while (true) {
-                message = queue.poll();
+                message = pollQueue();
                 if (message != null) {
                     return message;
                 }
@@ -197,16 +200,21 @@ public class MpscMailbox<T> implements Mailbox<T> {
             throw new IllegalArgumentException("Cannot drain to self");
         }
 
-        int count = 0;
-        while (count < maxElements) {
-            T message = queue.poll();
-            if (message == null) {
-                break;
+        consumerLock.lock();
+        try {
+            int count = 0;
+            while (count < maxElements) {
+                T message = queue.poll();
+                if (message == null) {
+                    break;
+                }
+                collection.add(message);
+                count++;
             }
-            collection.add(message);
-            count++;
+            return count;
+        } finally {
+            consumerLock.unlock();
         }
-        return count;
     }
 
     @Override
@@ -227,13 +235,27 @@ public class MpscMailbox<T> implements Mailbox<T> {
 
     @Override
     public void clear() {
-        queue.clear();
+        consumerLock.lock();
+        try {
+            queue.clear();
+        } finally {
+            consumerLock.unlock();
+        }
     }
 
     @Override
     public int capacity() {
         // Unbounded
         return Integer.MAX_VALUE;
+    }
+
+    private T pollQueue() {
+        consumerLock.lock();
+        try {
+            return queue.poll();
+        } finally {
+            consumerLock.unlock();
+        }
     }
 
     /**

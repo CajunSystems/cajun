@@ -128,10 +128,16 @@ given to the `ActorSystem`.
 
 ### When a mailbox is full
 
-`tell` waits until the actor makes room. After 30 seconds without room it throws
-`MailboxFullException`. An actor sending to itself never waits; the message is queued behind those
-already in its mailbox. `ask` waits no longer than its own timeout. To drop messages instead,
-configure the actor with the `DROP_NEW` or `DROP_OLDEST` backpressure strategy.
+- **Senders outside the actor system** wait until the actor makes room. After 30 seconds without
+  room, `tell` throws `MailboxFullException`. `ask` waits no longer than its own timeout.
+- **Actors and delayed messages** never wait, because actors waiting for each other could deadlock.
+  Their messages are queued beyond the mailbox's limit, in order, and a warning is logged the first
+  time. The limit therefore does not bound memory when one actor floods another.
+- **`tellWithOptions`** never exceeds the limit. It returns `false` if there is no room within the
+  timeout in its options, or at once with `BackpressureSendOptions.nonBlocking()`.
+
+To drop messages instead, configure the actor with the `DROP_NEW` or `DROP_OLDEST` backpressure
+strategy.
 
 ---
 

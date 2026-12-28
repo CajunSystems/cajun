@@ -31,7 +31,7 @@ public class BackpressureBuilder<T> {
     public BackpressureBuilder(Actor<T> actor) {
         this.actor = actor;
         this.pid = null;
-        this.backpressureConfig = new BackpressureConfig();
+        this.backpressureConfig = currentConfig(actor.getBackpressureManager());
     }
 
     /**
@@ -43,8 +43,13 @@ public class BackpressureBuilder<T> {
     public BackpressureBuilder(ActorSystem system, Pid pid) {
         this.actor = null;
         this.pid = pid;
-        this.backpressureConfig = new BackpressureConfig();
         this.manager = system.getBackpressureMonitor().getBackpressureManager(pid);
+        this.backpressureConfig = currentConfig(manager);
+    }
+
+    /** Settings that this builder does not change must keep their current values. */
+    private static BackpressureConfig currentConfig(BackpressureManager<?> manager) {
+        return manager != null ? manager.getConfigCopy() : new BackpressureConfig();
     }
 
     /**

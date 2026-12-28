@@ -103,6 +103,11 @@ public class BackpressureManager<T> {
         if (this.config.getStrategy() != null) {
             this.strategy = this.config.getStrategy();
         }
+        if (this.config.getCustomHandler() != null) {
+            @SuppressWarnings("unchecked")
+            CustomBackpressureHandler<T> handler = (CustomBackpressureHandler<T>) this.config.getCustomHandler();
+            this.customHandler = handler;
+        }
 
         // Set thresholds from config
         float highWatermark = this.config.getHighWatermark();
@@ -150,6 +155,15 @@ public class BackpressureManager<T> {
 
         // Set enabled flag last to ensure all configuration is complete
         this.enabled = true;
+    }
+
+    /**
+     * Returns a copy of the current configuration, including a strategy or handler set directly on
+     * this manager.
+     */
+    synchronized BackpressureConfig getConfigCopy() {
+        BackpressureConfig copy = config != null ? new BackpressureConfig(config) : new BackpressureConfig();
+        return copy.setStrategy(strategy).setCustomHandler(customHandler);
     }
 
     /**

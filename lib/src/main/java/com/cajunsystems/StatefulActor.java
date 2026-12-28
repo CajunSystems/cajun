@@ -597,11 +597,11 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
             stateInitializationFuture.thenRun(() -> {
                 logger.debug("Actor {} processing delayed message after state initialization", getActorId());
                 // Re-deliver the message now that state is initialized
-                tell(message);
+                runActorCode(() -> tell(message));
             }).exceptionally(ex -> {
                 logger.error("Error initializing state for actor {}", getActorId(), ex);
                 errorHook.accept(ex);
-                handleException(message, ex);
+                runActorCode(() -> handleException(message, ex));
                 metrics.errorOccurred();
                 return null;
             });
@@ -627,6 +627,8 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
                         // Set the async sender context for this processing thread
                         // This allows getSender() to work correctly in async processing
                         asyncSenderContext.set(capturedSender);
+                        // The journal may run this on a thread it shares between actors
+                        boolean previousSends = MailboxProcessor.enterNonBlockingSends();
 
                         try {
                             // Process the message and update the state
@@ -680,6 +682,7 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
                         } finally {
                             // Clear the async sender context after processing
                             asyncSenderContext.remove();
+                            MailboxProcessor.exitNonBlockingSends(previousSends);
                         }
                     } catch (Exception e) {
                         future.completeExceptionally(e);
@@ -688,7 +691,7 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
                 }).exceptionally(e -> {
                     logger.error("Error processing message in actor {} after retries", actorId, e);
                     errorHook.accept(e);
-                    handleException(message, e);
+                    runActorCode(() -> handleException(message, e));
                     metrics.errorOccurred();
                     return null;
                 });
@@ -703,10 +706,23 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
             .exceptionally(e -> {
                 logger.error("Error journaling message for actor {}", actorId, e);
                 errorHook.accept(e);
-                handleException(message, new ActorException("Failed to journal message", e));
+                runActorCode(() -> handleException(message, new ActorException("Failed to journal message", e)));
                 metrics.errorOccurred();
                 return null;
             });
+    }
+
+    /**
+     * Runs actor code on a thread other than the mailbox loop, with the loop's rule that sends never
+     * wait for space in a mailbox.
+     */
+    private static void runActorCode(Runnable code) {
+        boolean previous = MailboxProcessor.enterNonBlockingSends();
+        try {
+            code.run();
+        } finally {
+            MailboxProcessor.exitNonBlockingSends(previous);
+        }
     }
 
     /**

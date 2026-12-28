@@ -49,6 +49,27 @@ public class BackpressureConfig {
     }
 
     /**
+     * Creates a copy of another BackpressureConfig.
+     *
+     * @param other The configuration to copy
+     */
+    public BackpressureConfig(BackpressureConfig other) {
+        this.minCapacity = other.minCapacity;
+        this.metricsUpdateIntervalMs = other.metricsUpdateIntervalMs;
+        this.growthFactor = other.growthFactor;
+        this.shrinkFactor = other.shrinkFactor;
+        this.highWatermark = other.highWatermark;
+        this.lowWatermark = other.lowWatermark;
+        this.warningThreshold = other.warningThreshold;
+        this.criticalThreshold = other.criticalThreshold;
+        this.recoveryThreshold = other.recoveryThreshold;
+        this.strategy = other.strategy;
+        this.customHandler = other.customHandler;
+        this.maxEventsToKeep = other.maxEventsToKeep;
+        this.maxCapacity = other.maxCapacity;
+    }
+
+    /**
      * Sets the minimum capacity for the backpressure buffer.
      * 
      * @param minCapacity The minimum capacity

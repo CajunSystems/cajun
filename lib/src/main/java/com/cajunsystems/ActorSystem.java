@@ -1020,25 +1020,23 @@ public class ActorSystem {
         String taskId = generateActorId();
         ScheduledFuture<?> future = delayScheduler.schedule(() -> {
             pendingDelayedMessages.remove(taskId);
-            deliverFromTimer(actorId, () -> routeMessage(actorId, message));
+            deliverFromTimer(() -> routeMessage(actorId, message));
         }, delay, timeUnit);
         pendingDelayedMessages.put(taskId, future);
     }
 
     /**
-     * Runs a delivery on a timer thread, unless the target's mailbox is full. The delivery would
-     * then wait for space and hold up every other timer (delayed messages, ask timeouts), so it
-     * is moved to a thread of its own.
+     * Runs a delivery on a timer thread. The delivery never waits for space in a mailbox, which
+     * would hold up every other timer (delayed messages, ask timeouts, cluster heartbeats).
      *
-     * @param actorId The ID of the actor the message is for
      * @param delivery The delivery to run
      */
-    protected final void deliverFromTimer(String actorId, Runnable delivery) {
-        Actor<?> actor = actors.get(actorId);
-        if (actor != null && actor.isMailboxFull()) {
-            Thread.ofVirtual().name("delayed-send-" + actorId).start(delivery);
-        } else {
+    protected final void deliverFromTimer(Runnable delivery) {
+        boolean previous = MailboxProcessor.enterNonBlockingSends();
+        try {
             delivery.run();
+        } finally {
+            MailboxProcessor.exitNonBlockingSends(previous);
         }
     }
 

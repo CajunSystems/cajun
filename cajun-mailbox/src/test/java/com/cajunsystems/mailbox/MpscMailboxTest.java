@@ -616,4 +616,37 @@ class MpscMailboxTest {
         }
         consumer.join();
     }
+
+    @Test
+    @org.junit.jupiter.api.Timeout(30)
+    void messagesAreRemovedOnceWhenAnotherThreadAlsoPolls() throws Exception {
+        // As when a sender drops the oldest message while the actor is reading
+        MpscMailbox<Integer> mailbox = new MpscMailbox<>(2);
+        int count = 500_000;
+        java.util.concurrent.atomic.AtomicIntegerArray seen = new java.util.concurrent.atomic.AtomicIntegerArray(count);
+        java.util.concurrent.atomic.AtomicInteger removed = new java.util.concurrent.atomic.AtomicInteger();
+        Runnable consumer = () -> {
+            while (removed.get() < count) {
+                Integer m = mailbox.poll();
+                if (m != null) {
+                    seen.incrementAndGet(m);
+                    removed.incrementAndGet();
+                }
+            }
+        };
+        Thread first = new Thread(consumer);
+        Thread second = new Thread(consumer);
+        first.setDaemon(true);
+        second.setDaemon(true);
+        first.start();
+        second.start();
+        for (int i = 0; i < count; i++) {
+            mailbox.offer(i);
+        }
+        first.join();
+        second.join();
+        for (int i = 0; i < count; i++) {
+            assertEquals(1, seen.get(i), "message " + i);
+        }
+    }
 }
