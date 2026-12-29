@@ -73,33 +73,57 @@ public class RetryStrategy implements Serializable {
             int attempt,
             CompletableFuture<T> result,
             Executor executor) {
-        operation.get()
+        CompletableFuture<T> attemptResult;
+        try {
+            attemptResult = operation.get();
+        } catch (Throwable t) {
+            attemptResult = CompletableFuture.failedFuture(t);
+        }
+        attemptResult
             .thenAccept(result::complete)
             .exceptionally(ex -> {
-                if (attempt < maxRetries && retryableExceptionPredicate.test(ex)) {
-                    long delay = calculateDelay(attempt);
-                    logger.debug("Operation failed with exception: {}. Retrying in {}ms (attempt {}/{})",
-                            ex.getMessage(), delay, attempt + 1, maxRetries);
-                    
-                    // Schedule retry after delay
-                    CompletableFuture.runAsync(() -> {
-                        try {
-                            Thread.sleep(delay);
-                            executeWithRetry(operation, attempt + 1, result, executor);
-                        } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                            result.completeExceptionally(e);
-                        }
-                    }, executor);
-                } else {
-                    logger.warn("Operation failed after {} attempts with exception: {}",
-                            attempt + 1, ex.getMessage());
+                // Whatever goes wrong here must complete the result, or its caller waits forever
+                try {
+                    retryOrFail(operation, attempt, result, executor, ex);
+                } catch (Throwable t) {
+                    logger.error("Could not retry a failed operation", t);
+                    if (t != ex) {
+                        ex.addSuppressed(t);
+                    }
                     result.completeExceptionally(ex);
                 }
                 return null;
             });
     }
-    
+
+    private <T> void retryOrFail(
+            Supplier<CompletableFuture<T>> operation,
+            int attempt,
+            CompletableFuture<T> result,
+            Executor executor,
+            Throwable ex) {
+        if (attempt < maxRetries && retryableExceptionPredicate.test(ex)) {
+            long delay = calculateDelay(attempt);
+            logger.debug("Operation failed with exception: {}. Retrying in {}ms (attempt {}/{})",
+                    ex.getMessage(), delay, attempt + 1, maxRetries);
+
+            // Schedule retry after delay
+            CompletableFuture.runAsync(() -> {
+                try {
+                    Thread.sleep(delay);
+                    executeWithRetry(operation, attempt + 1, result, executor);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    result.completeExceptionally(e);
+                }
+            }, executor);
+        } else {
+            logger.warn("Operation failed after {} attempts with exception: {}",
+                    attempt + 1, ex.getMessage());
+            result.completeExceptionally(ex);
+        }
+    }
+
     /**
      * Calculates the delay for the next retry attempt using exponential backoff.
      *

@@ -490,6 +490,12 @@ public class MailboxProcessor<T> {
                         logger.error("Actor {} error processing message: {}", actorId, msg, e);
                         // The Supervisor handles reprocessing via its shouldReprocess flag
                         exceptionHandler.accept(msg, e);
+                    } finally {
+                        // An interrupt left behind by a handler would end the loop. stop() clears
+                        // `running` before it interrupts, so its interrupt is never discarded.
+                        if (Thread.interrupted() && !isLoopActive()) {
+                            Thread.currentThread().interrupt();
+                        }
                     }
                 }
             } catch (InterruptedException e) {

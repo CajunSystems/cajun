@@ -265,13 +265,13 @@ public class BatchedFileMessageJournal<M> extends FileMessageJournal<M> implemen
                         entry.getFuture().complete(seqNum);
 
                         logger.debug("Appended message for actor {} with sequence number {}", actorId, seqNum);
-                    } catch (Exception e) {
+                    } catch (Throwable e) {
                         logger.error("Failed to append message for actor {}", actorId, e);
                         entry.getFuture().completeExceptionally(
                                 new RuntimeException("Failed to append message for actor " + actorId, e));
                     }
                 }
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 logger.error("Failed to flush batch for actor {}", actorId, e);
                 // Complete all futures with exception
                 for (MessageBatchEntry<M> entry : batch) {

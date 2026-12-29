@@ -87,6 +87,9 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
     // How often a wait on the actor's thread re-checks whether the actor was stopped
     private static final long WAIT_SLICE_MS = 100;
 
+    // How long such a wait lasts before it is logged
+    private static final long SLOW_WAIT_NANOS = TimeUnit.SECONDS.toNanos(30);
+
     // Truncation configuration (global default with per-actor override)
     private static volatile PersistenceTruncationConfig globalTruncationConfig =
             PersistenceTruncationConfig.defaultSync();
@@ -428,7 +431,11 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
     }
 
     // CompletableFuture that completes when state initialization is done
-    private final CompletableFuture<Void> stateInitializationFuture = new CompletableFuture<>();
+    // Replaced when an actor whose initialization failed is started again
+    private volatile CompletableFuture<Void> stateInitializationFuture = new CompletableFuture<>();
+
+    // Completes when every snapshot started so far has been saved or has failed
+    private volatile CompletableFuture<Void> pendingSnapshots = CompletableFuture.completedFuture(null);
     
     /**
      * Ensures the persistence executor is usable before the actor starts processing messages.
@@ -468,12 +475,16 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
         registerForAsyncTruncationIfNeeded();
         
         // Initialize state asynchronously to avoid blocking the actor thread
+        if (stateInitializationFuture.isCompletedExceptionally()) {
+            stateInitializationFuture = new CompletableFuture<>();
+        }
+        CompletableFuture<Void> initialized = stateInitializationFuture;
         initializeState().thenRun(() -> {
             logger.debug("Actor {} state initialization completed", getActorId());
-            stateInitializationFuture.complete(null);
+            initialized.complete(null);
         }).exceptionally(ex -> {
             logger.error("Actor {} state initialization failed", getActorId(), ex);
-            stateInitializationFuture.completeExceptionally(ex);
+            initialized.completeExceptionally(ex);
             metrics.errorOccurred();
             return null;
         });
@@ -524,6 +535,10 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
                 // Already shutting down, hook will run anyway
             }
         }
+
+        // Wait for snapshots still being saved: one that fails sets stateChanged again, and a new actor
+        // with this ID must not read one that is half written
+        pendingSnapshots.join();
 
         // Ensure the final state is persisted before stopping
         if (stateInitialized && currentState.get() != null) {
@@ -613,7 +628,7 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
     @Override
     protected final void receive(Message message) {
         try {
-            Throwable initError = await(stateInitializationFuture);
+            Throwable initError = stateInitialized ? null : await(stateInitializationFuture);
             if (initError != null) {
                 logger.error("Error initializing state for actor {}", getActorId(), initError);
                 messageFailed(message, initError, initError);
@@ -654,10 +669,11 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
             // Async truncation mode: trigger occasional cleanup in the background
             maybeRunAsyncTruncation();
         } catch (InterruptedException e) {
-            // The actor is being stopped. If the message is in the journal, recovery will replay it.
+            // The actor is being stopped. If the message is in the journal, a new actor with this ID
+            // replays it.
             logger.debug("Actor {} stopped before it finished a message", actorId);
             Thread.currentThread().interrupt();
-        } catch (RuntimeException e) {
+        } catch (Throwable e) {
             // Thrown by the journal or retry strategy itself
             logger.error("Error processing message in actor {}", actorId, e);
             messageFailed(message, e, e);
@@ -672,6 +688,8 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
      */
     private Throwable await(CompletableFuture<?> future) throws InterruptedException {
         CompletableFuture<Throwable> outcome = future.handle((value, error) -> error);
+        long started = System.nanoTime();
+        boolean reported = false;
         while (true) {
             try {
                 return outcome.get(WAIT_SLICE_MS, TimeUnit.MILLISECONDS);
@@ -681,8 +699,19 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
                 if (!isRunning()) {
                     throw new InterruptedException("Actor " + actorId + " stopped");
                 }
+                if (!reported && System.nanoTime() - started > SLOW_WAIT_NANOS) {
+                    reported = true;
+                    logger.warn("Actor {} has waited over {} s for its journal, state or a retry",
+                            actorId, TimeUnit.NANOSECONDS.toSeconds(SLOW_WAIT_NANOS));
+                }
             } catch (ExecutionException e) {
                 return e.getCause();
+            } catch (InterruptedException e) {
+                // stop() clears the running flag before it interrupts, so if the actor is running the
+                // interrupt was left behind by a handler
+                if (!isRunning()) {
+                    throw e;
+                }
             }
         }
     }
@@ -693,7 +722,7 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
         try {
             errorHook.accept(error);
             handleException(message, reported);
-        } catch (RuntimeException e) {
+        } catch (Throwable e) {
             // Not rethrown: the mailbox loop would hand the message to supervision a second time
             logger.error("Error handling a failure in actor {}", actorId, e);
         }
@@ -736,7 +765,8 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
                 }
             }
             return CompletableFuture.completedFuture(null);
-        } catch (Exception e) {
+        } catch (Throwable e) {
+            // Errors too: the actor's thread is waiting for this attempt to report back
             return CompletableFuture.failedFuture(e);
         } finally {
             asyncSenderContext.remove();
@@ -1012,34 +1042,40 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
                     int processedCount = 0;
                     int errorCount = 0;
                     
-                    for (JournalEntry<Message> entry : entries) {
-                        try {
-                            State currentStateValue = currentState.get();
-                            long seqNum = entry.getSequenceNumber();
-                            Message msg = entry.getMessage();
+                    // The mailbox is not read until recovery ends, so sends must not wait for space
+                    boolean previousSends = MailboxProcessor.enterNonBlockingSends();
+                    try {
+                        for (JournalEntry<Message> entry : entries) {
+                            try {
+                                State currentStateValue = currentState.get();
+                                long seqNum = entry.getSequenceNumber();
+                                Message msg = entry.getMessage();
                             
-                            logger.debug("Replaying message with sequence {} for actor {}: {}", 
-                                    seqNum, actorId, msg.getClass().getSimpleName());
+                                logger.debug("Replaying message with sequence {} for actor {}: {}", 
+                                        seqNum, actorId, msg.getClass().getSimpleName());
                             
-                            State newState = processMessage(currentStateValue, msg);
+                                State newState = processMessage(currentStateValue, msg);
                             
-                            // Only update if state has changed
-                            if (newState != currentStateValue && (newState == null || !newState.equals(currentStateValue))) {
-                                currentState.set(newState);
-                                stateWasChanged = true;
-                                changesSinceLastSnapshot++;
-                                logger.debug("State changed during replay for actor {} at sequence {}", 
-                                        actorId, seqNum);
+                                // Only update if state has changed
+                                if (newState != currentStateValue && (newState == null || !newState.equals(currentStateValue))) {
+                                    currentState.set(newState);
+                                    stateWasChanged = true;
+                                    changesSinceLastSnapshot++;
+                                    logger.debug("State changed during replay for actor {} at sequence {}", 
+                                            actorId, seqNum);
+                                }
+                            
+                                lastSeq = seqNum;
+                                processedCount++;
+                            } catch (Exception e) {
+                                errorCount++;
+                                logger.error("Error replaying message with sequence {} for actor {}", 
+                                        entry.getSequenceNumber(), actorId, e);
+                                // Continue with next message
                             }
-                            
-                            lastSeq = seqNum;
-                            processedCount++;
-                        } catch (Exception e) {
-                            errorCount++;
-                            logger.error("Error replaying message with sequence {} for actor {}", 
-                                    entry.getSequenceNumber(), actorId, e);
-                            // Continue with next message
                         }
+                    } finally {
+                        MailboxProcessor.exitNonBlockingSends(previousSends);
                     }
                     
                     if (lastSeq >= 0) {
@@ -1098,7 +1134,6 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
 
         return saveSnapshot().thenAccept(sequence -> {
             if (sequence.isEmpty()) {
-                stateChanged = true;
                 return;
             }
             // Automatic truncation in sync mode for truncation-capable journals. Only up to the
@@ -1136,8 +1171,14 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
         }
 
         logger.debug("Taking snapshot for actor {} at sequence {}", actorId, sequence);
-        return snapshotStore.saveSnapshot(actorId, state, sequence)
-                .thenApply(v -> {
+        CompletableFuture<Void> save;
+        try {
+            save = snapshotStore.saveSnapshot(actorId, state, sequence);
+        } catch (Exception e) {
+            // The message was handled; failing it here would make a retry apply it again
+            save = CompletableFuture.failedFuture(e);
+        }
+        CompletableFuture<OptionalLong> result = save.thenApply(v -> {
                     logger.debug("Snapshot taken for actor {} at sequence {}", actorId, sequence);
                     metrics.snapshotTaken();
                     return OptionalLong.of(sequence);
@@ -1145,8 +1186,13 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
                 .exceptionally(e -> {
                     logger.error("Error taking snapshot for actor {}", actorId, e);
                     metrics.errorOccurred();
+                    stateChanged = true; // Still to be saved
                     return OptionalLong.empty();
                 });
+        synchronized (stateLock) {
+            pendingSnapshots = CompletableFuture.allOf(pendingSnapshots, result);
+        }
+        return result;
     }
 
     /**
@@ -1199,11 +1245,10 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
      * @return A CompletableFuture that completes when the snapshot has been taken
      */
     protected CompletableFuture<Void> forceSnapshot() {
-        CompletableFuture<Void> result = takeSnapshot();
         lastSnapshotTime = System.currentTimeMillis();
-        stateChanged = false;
+        stateChanged = false; // Set again if the snapshot fails
         changesSinceLastSnapshot = 0; // Reset changes counter
-        return result;
+        return takeSnapshot();
     }
 
     /**
@@ -1316,7 +1361,7 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
                            future.completeExceptionally(e);
                            return null;
                        });
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 future.completeExceptionally(e);
             }
         }, persistenceExecutor);
