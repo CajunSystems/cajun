@@ -70,7 +70,7 @@ public class BackpressureBuilder<T> {
      * When the mailbox fill ratio exceeds this threshold, the actor
      * will transition to the CRITICAL state.
      *
-     * @param threshold The critical threshold (default: 0.9)
+     * @param threshold The critical threshold (default: 0.8). Same setting as the high watermark.
      * @return This builder for method chaining
      */
     public BackpressureBuilder<T> withCriticalThreshold(float threshold) {
@@ -84,7 +84,7 @@ public class BackpressureBuilder<T> {
      * being in WARNING or CRITICAL state, the actor will transition
      * to the RECOVERY state.
      *
-     * @param threshold The recovery threshold (default: 0.5)
+     * @param threshold The recovery threshold (default: 0.2). Same setting as the low watermark.
      * @return This builder for method chaining
      */
     public BackpressureBuilder<T> withRecoveryThreshold(float threshold) {

@@ -291,6 +291,33 @@ class MailboxDeliveryTest {
         system.configureBackpressure(pid).withWarningThreshold(0.6f).apply();
         assertEquals(BackpressureStrategy.DROP_NEW,
                 system.getActor(pid).getBackpressureManager().getStrategy());
+        assertThresholds(pid, 0.6f, 0.8f, 0.2f);
+    }
+
+    @Test
+    void thresholdsFromEveryRouteTakeEffect() {
+        system = new ActorSystem(new ThreadPoolFactory(), new BackpressureConfig());
+        Pid pid = system.<Integer>actorOf(handler((m, ctx) -> { })).withBackpressureConfig(new BackpressureConfig()
+                .setWarningThreshold(0.85f).setCriticalThreshold(0.9f).setRecoveryThreshold(0.5f)).spawn();
+        assertThresholds(pid, 0.85f, 0.9f, 0.5f);
+
+        // Set directly on the manager: kept by a builder that changes something else
+        system.getActor(pid).getBackpressureManager().setThresholds(0.55f, 0.75f, 0.35f);
+        system.configureBackpressure(pid).withStrategy(BackpressureStrategy.DROP_OLDEST).apply();
+        assertThresholds(pid, 0.55f, 0.75f, 0.35f);
+
+        system.configureBackpressure(pid).withCriticalThreshold(0.95f).withRecoveryThreshold(0.4f).apply();
+        assertThresholds(pid, 0.55f, 0.95f, 0.4f);
+
+        // The watermarks are the same settings under another name
+        system.configureBackpressure(pid).withHighWatermark(0.65f).withLowWatermark(0.3f).apply();
+        assertThresholds(pid, 0.55f, 0.65f, 0.3f);
+    }
+
+    private void assertThresholds(Pid pid, float warning, float critical, float recovery) {
+        var status = system.getBackpressureStatus(pid);
+        assertEquals(List.of(warning, critical, recovery), List.of(status.getWarningThreshold(),
+                status.getCriticalThreshold(), status.getRecoveryThreshold()));
     }
 
     // --- mailbox size ---

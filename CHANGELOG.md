@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`BackpressureConfig.setStrategy` was ignored** when passed at spawn; every actor used `BLOCK`.
   Custom handlers in the config were ignored too. `configureBackpressure` now changes only the
   settings it is given, instead of resetting the others to their defaults.
+- **Backpressure thresholds were ignored.** The warning, critical and recovery thresholds had no
+  effect; only the high and low watermarks did. All now apply. The critical threshold and the high
+  watermark are one setting, as are the recovery threshold and the low watermark: the last value set
+  wins, and the defaults remain 0.8 and 0.2.
 - **`MpscMailbox` could lose or duplicate messages** when a sender dropped the oldest message, or
   the actor was stopped, while the actor was reading.
 - **The actor system's `MailboxConfig` was ignored** by `actorOf`/`statefulActorOf`, and sizes
