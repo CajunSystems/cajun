@@ -149,21 +149,31 @@ public class LmdbSnapshotStore<S extends Serializable> implements SnapshotStore<
 
     /**
      * Finds the most recent snapshot written by an older version. Sequence numbers could start again
-     * from 0 in those versions, so the time decides.
+     * from 0 in those versions, so the time decides. Unreadable snapshots are skipped, unless there is
+     * nothing else.
      */
     private Optional<SnapshotEntry<S>> findLegacySnapshot(Cursor<ByteBuffer> cursor, long maxSequence)
             throws IOException {
         SnapshotEntry<S> latest = null;
+        Exception unreadable = null;
         boolean found = keys.seekLegacy(cursor);
         while (found) {
             Long sequence = keys.legacySequence(cursor);
             if (sequence != null && sequence <= maxSequence) {
-                SnapshotEntry<S> snapshot = deserializeSnapshot(LmdbKeys.bytes(cursor.val()));
-                if (latest == null || snapshot.getTimestamp().isAfter(latest.getTimestamp())) {
-                    latest = snapshot;
+                try {
+                    SnapshotEntry<S> snapshot = deserializeSnapshot(LmdbKeys.bytes(cursor.val()));
+                    if (latest == null || snapshot.getTimestamp().isAfter(latest.getTimestamp())) {
+                        latest = snapshot;
+                    }
+                } catch (Exception e) {
+                    logger.warn("Skipping unreadable snapshot of actor {} at sequence {}", actorId, sequence, e);
+                    unreadable = e;
                 }
             }
             found = cursor.next() && keys.isInLegacyRange(cursor);
+        }
+        if (latest == null && unreadable != null) {
+            throw new IOException("No snapshot of actor " + actorId + " can be read", unreadable);
         }
         return Optional.ofNullable(latest);
     }

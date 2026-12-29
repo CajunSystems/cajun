@@ -24,11 +24,13 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class LmdbPersistenceTest {
@@ -189,12 +191,30 @@ class LmdbPersistenceTest {
         try (ObjectOutputStream out = new ObjectOutputStream(bytes)) {
             out.writeObject(value);
         }
+        putLegacy(database, key, bytes.toByteArray());
+    }
+
+    private void putLegacy(String database, String key, byte[] value) {
         try (Env<ByteBuffer> env = Env.create().setMapSize(MAP_SIZE).setMaxDbs(10).open(dir.toFile())) {
             Dbi<ByteBuffer> db = env.openDbi(database, DbiFlags.MDB_CREATE);
             byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
             db.put(ByteBuffer.allocateDirect(keyBytes.length).put(keyBytes).flip(),
-                    ByteBuffer.allocateDirect(bytes.size()).put(bytes.toByteArray()).flip());
+                    ByteBuffer.allocateDirect(value.length).put(value).flip());
         }
+    }
+
+    @Test
+    void anUnreadableSnapshotFromAnOlderVersionDoesNotHideAReadableOne() throws Exception {
+        provider.close();
+        byte[] unreadable = {1, 2, 3};
+        putLegacy("snapshots", "actor:a:snapshot:0", unreadable);
+        putLegacy("snapshots", "actor:a:snapshot:9", new SnapshotEntry<>("a", "good", 9));
+        putLegacy("snapshots", "actor:b:snapshot:0", unreadable);
+        open();
+
+        assertEquals("good", get(provider.<String>createSnapshotStore("a").getLatestSnapshot("a")).orElseThrow().getState());
+        // With nothing readable, it must not look as if there were no snapshot
+        assertThrows(ExecutionException.class, () -> get(provider.createSnapshotStore("b").getLatestSnapshot("b")));
     }
 
     @Test

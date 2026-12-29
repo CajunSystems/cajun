@@ -64,6 +64,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - LMDB records now use a new key format. After upgrading, an actor's most recent old snapshot is
     still used. Its old journal entries are not replayed, because some may have been overwritten.
   - Older versions cannot read records written by this one.
+  - Journals now keep every entry until you delete it, because automatic truncation does not cover
+    LMDB. Call `truncateBefore` with the latest snapshot's sequence number from time to time, or the
+    map eventually fills up and new messages fail. See the persistence guide.
 
 ## [0.7.2] - 2026-07-25
 

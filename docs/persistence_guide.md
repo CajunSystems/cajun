@@ -454,6 +454,11 @@ truncation does not cover LMDB. To delete entries that a snapshot already covers
 journal.truncateBefore("my-actor", snapshotSequenceNumber);
 ```
 
+If you never do this, the map eventually fills up and new messages fail to be journaled. Do not pass a
+number above the latest snapshot's: that can empty the journal, and numbering then starts again from 0.
+Recovery skips messages numbered below the snapshot, so they would be lost after a restart. File
+journals behave the same way.
+
 LMDB reuses the space, but the database file does not shrink. Old snapshots are deleted
 automatically. To change how many are kept:
 
