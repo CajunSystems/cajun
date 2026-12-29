@@ -593,7 +593,7 @@ public abstract class Actor<Message> {
      * @param message The message to forward
      */
     public <T> void forward(Pid target, T message) {
-        String originalSender = senderContext.get();
+        String originalSender = getSender().map(Pid::actorId).orElse(null);
         if (originalSender != null) {
             // Wrap the message with the original sender context
             Object wrapped = ActorSystem.wrapWithSender(message, originalSender);
@@ -721,6 +721,11 @@ public abstract class Actor<Message> {
      */
     public SupervisionStrategy getSupervisionStrategy() {
         return supervisionStrategy;
+    }
+
+    /** Whether another thread stopped this actor while the calling thread was running its loop. */
+    boolean isLoopStoppedByOther() {
+        return mailboxProcessor.isLoopStoppedByOther();
     }
 
     /**

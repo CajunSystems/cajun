@@ -201,6 +201,10 @@ public class StatefulActorTest {
             actor.tell(new StringMessage("increment"));
             boolean incrementProcessed = actor.waitForIncrement(1000);
             assertTrue(incrementProcessed, "Timed out waiting for increment");
+            // The handler has run, but its new state is set only after it returns
+            for (int i = 0; i < 200 && actor.getCurrentValue() == 0; i++) {
+                Thread.sleep(5);
+            }
             
             int afterIncrementValue = actor.getCurrentValue();
             assertEquals(1, afterIncrementValue, "State should be 1 after increment");
