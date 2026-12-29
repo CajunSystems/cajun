@@ -15,7 +15,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 
 import static java.nio.ByteBuffer.allocateDirect;
-import static java.nio.charset.StandardCharsets.UTF_8;
 
 /**
  * LMDB-based snapshot store for fast state recovery.
@@ -26,7 +25,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
  * - Point lookups: ~1-2 million/sec
  * - Automatic deduplication via key overwriting
  *
- * Key format: "actor:{actorId}:snapshot:{sequenceNumber}"
+ * Key format: see {@link LmdbKeys}
  * Value format: Serialized SnapshotEntry
  *
  * Strategy:
@@ -43,10 +42,9 @@ public class LmdbSnapshotStore<S extends Serializable> implements SnapshotStore<
     private final String actorId;
     private final Env<ByteBuffer> env;
     private final Dbi<ByteBuffer> db;
-    private final String keyPrefix;
+    private final LmdbKeys keys;
 
     // Buffer configuration
-    private static final int KEY_BUFFER_SIZE = 256;
     private static final int VALUE_BUFFER_SIZE = 1024 * 1024; // 1MB max snapshot size
 
     // Retention configuration
@@ -56,7 +54,7 @@ public class LmdbSnapshotStore<S extends Serializable> implements SnapshotStore<
         this.actorId = actorId;
         this.env = env;
         this.db = db;
-        this.keyPrefix = "actor:" + actorId + ":snapshot:";
+        this.keys = new LmdbKeys(actorId, "snapshot");
     }
 
     /**
@@ -110,32 +108,22 @@ public class LmdbSnapshotStore<S extends Serializable> implements SnapshotStore<
     // Legacy synchronous helpers used internally by async API
 
     public void saveSnapshot(SnapshotEntry<S> snapshot) throws IOException {
-        ByteBuffer keyBuf = allocateDirect(KEY_BUFFER_SIZE);
-        ByteBuffer valBuf = allocateDirect(VALUE_BUFFER_SIZE);
-
         try {
-            // Serialize key
-            String key = keyPrefix + snapshot.getSequenceNumber();
-            keyBuf.put(key.getBytes(UTF_8)).flip();
-
-            // Serialize value
             byte[] valueBytes = serializeSnapshot(snapshot);
             if (valueBytes.length > VALUE_BUFFER_SIZE) {
                 throw new IOException("Snapshot too large: " + valueBytes.length +
                                     " bytes (max: " + VALUE_BUFFER_SIZE + ")");
             }
-            valBuf.put(valueBytes).flip();
 
             // Write to LMDB
             try (Txn<ByteBuffer> txn = env.txnWrite()) {
-                db.put(txn, keyBuf, valBuf);
+                db.put(txn, keys.key(snapshot.getSequenceNumber()),
+                        allocateDirect(valueBytes.length).put(valueBytes).flip());
+                deleteOldSnapshots(txn);
                 txn.commit();
             }
 
             logger.debug("Saved snapshot for actor {} at sequence {}", actorId, snapshot.getSequenceNumber());
-
-            // Cleanup old snapshots
-            cleanupOldSnapshots();
 
         } catch (Exception e) {
             throw new IOException("Failed to save snapshot for actor " + actorId, e);
@@ -143,82 +131,65 @@ public class LmdbSnapshotStore<S extends Serializable> implements SnapshotStore<
     }
 
     public Optional<SnapshotEntry<S>> getLatestSnapshot() throws IOException {
-        try (Txn<ByteBuffer> txn = env.txnRead()) {
-            try (Cursor<ByteBuffer> cursor = db.openCursor(txn)) {
-                // Find the last snapshot for this actor
-                String endKey = keyPrefix + Long.MAX_VALUE;
-                ByteBuffer keyBuf = allocateDirect(KEY_BUFFER_SIZE);
-                keyBuf.put(endKey.getBytes(UTF_8)).flip();
-
-                if (cursor.get(keyBuf, GetOp.MDB_SET_RANGE)) {
-                    // Go back one if we overshot
-                    if (cursor.prev()) {
-                        return extractSnapshotFromCursor(cursor);
-                    }
-                } else if (cursor.last()) {
-                    // No exact match, check last entry in entire DB
-                    return extractSnapshotFromCursor(cursor);
-                }
-            }
-        } catch (Exception e) {
-            throw new IOException("Failed to get latest snapshot for actor " + actorId, e);
-        }
-
-        return Optional.empty();
+        return getSnapshotAtOrBefore(Long.MAX_VALUE);
     }
 
     public Optional<SnapshotEntry<S>> getSnapshotAtOrBefore(long sequenceNumber) throws IOException {
-        try (Txn<ByteBuffer> txn = env.txnRead()) {
-            try (Cursor<ByteBuffer> cursor = db.openCursor(txn)) {
-                // Find snapshot at or before the sequence number
-                String seekKey = keyPrefix + sequenceNumber;
-                ByteBuffer keyBuf = allocateDirect(KEY_BUFFER_SIZE);
-                keyBuf.put(seekKey.getBytes(UTF_8)).flip();
-
-                if (cursor.get(keyBuf, GetOp.MDB_SET_RANGE)) {
-                    // Check if exact match
-                    Optional<SnapshotEntry<S>> snapshot = extractSnapshotFromCursor(cursor);
-                    if (snapshot.isPresent() && snapshot.get().getSequenceNumber() <= sequenceNumber) {
-                        return snapshot;
-                    }
-
-                    // Go back one
-                    if (cursor.prev()) {
-                        return extractSnapshotFromCursor(cursor);
-                    }
-                } else if (cursor.last()) {
-                    // No range match, try last entry
-                    return extractSnapshotFromCursor(cursor);
-                }
+        try (Txn<ByteBuffer> txn = env.txnRead();
+             Cursor<ByteBuffer> cursor = db.openCursor(txn)) {
+            if (keys.seekAtOrBefore(cursor, sequenceNumber)) {
+                return Optional.of(deserializeSnapshot(LmdbKeys.bytes(cursor.val())));
             }
+            return findLegacySnapshot(cursor, sequenceNumber);
         } catch (Exception e) {
             throw new IOException("Failed to get snapshot at/before sequence " + sequenceNumber +
                                 " for actor " + actorId, e);
         }
-
-        return Optional.empty();
     }
 
+    /**
+     * Finds the most recent snapshot written by an older version. Sequence numbers could start again
+     * from 0 in those versions, so the time decides. Unreadable snapshots are skipped, unless there is
+     * nothing else.
+     */
+    private Optional<SnapshotEntry<S>> findLegacySnapshot(Cursor<ByteBuffer> cursor, long maxSequence)
+            throws IOException {
+        SnapshotEntry<S> latest = null;
+        Exception unreadable = null;
+        boolean found = keys.seekLegacy(cursor);
+        while (found) {
+            Long sequence = keys.legacySequence(cursor);
+            if (sequence != null && sequence <= maxSequence) {
+                try {
+                    SnapshotEntry<S> snapshot = deserializeSnapshot(LmdbKeys.bytes(cursor.val()));
+                    if (latest == null || snapshot.getTimestamp().isAfter(latest.getTimestamp())) {
+                        latest = snapshot;
+                    }
+                } catch (Exception e) {
+                    logger.warn("Skipping unreadable snapshot of actor {} at sequence {}", actorId, sequence, e);
+                    unreadable = e;
+                }
+            }
+            found = cursor.next() && keys.isInLegacyRange(cursor);
+        }
+        if (latest == null && unreadable != null) {
+            throw new IOException("No snapshot of actor " + actorId + " can be read", unreadable);
+        }
+        return Optional.ofNullable(latest);
+    }
+
+    /**
+     * Gets all snapshots, oldest first. Snapshots written by older versions are not included.
+     */
     public List<SnapshotEntry<S>> getAllSnapshots() throws IOException {
         List<SnapshotEntry<S>> snapshots = new ArrayList<>();
 
-        try (Txn<ByteBuffer> txn = env.txnRead()) {
-            try (Cursor<ByteBuffer> cursor = db.openCursor(txn)) {
-                String startKey = keyPrefix + "0";
-                ByteBuffer keyBuf = allocateDirect(KEY_BUFFER_SIZE);
-                keyBuf.put(startKey.getBytes(UTF_8)).flip();
-
-                if (cursor.get(keyBuf, GetOp.MDB_SET_RANGE)) {
-                    do {
-                        Optional<SnapshotEntry<S>> snapshot = extractSnapshotFromCursor(cursor);
-                        if (snapshot.isPresent()) {
-                            snapshots.add(snapshot.get());
-                        } else {
-                            // Reached different actor's snapshots
-                            break;
-                        }
-                    } while (cursor.next());
-                }
+        try (Txn<ByteBuffer> txn = env.txnRead();
+             Cursor<ByteBuffer> cursor = db.openCursor(txn)) {
+            boolean found = keys.seekAtOrAfter(cursor, Long.MIN_VALUE);
+            while (found) {
+                snapshots.add(deserializeSnapshot(LmdbKeys.bytes(cursor.val())));
+                found = cursor.next() && keys.isOwn(cursor);
             }
         } catch (Exception e) {
             throw new IOException("Failed to get all snapshots for actor " + actorId, e);
@@ -229,11 +200,7 @@ public class LmdbSnapshotStore<S extends Serializable> implements SnapshotStore<
 
     public void deleteSnapshot(long sequenceNumber) throws IOException {
         try (Txn<ByteBuffer> txn = env.txnWrite()) {
-            String key = keyPrefix + sequenceNumber;
-            ByteBuffer keyBuf = allocateDirect(KEY_BUFFER_SIZE);
-            keyBuf.put(key.getBytes(UTF_8)).flip();
-
-            db.delete(txn, keyBuf);
+            db.delete(txn, keys.key(sequenceNumber));
             txn.commit();
 
             logger.debug("Deleted snapshot at sequence {} for actor {}", sequenceNumber, actorId);
@@ -245,24 +212,18 @@ public class LmdbSnapshotStore<S extends Serializable> implements SnapshotStore<
     public void deleteAllSnapshots() throws IOException {
         try (Txn<ByteBuffer> txn = env.txnWrite()) {
             try (Cursor<ByteBuffer> cursor = db.openCursor(txn)) {
-                String startKey = keyPrefix + "0";
-                ByteBuffer keyBuf = allocateDirect(KEY_BUFFER_SIZE);
-                keyBuf.put(startKey.getBytes(UTF_8)).flip();
+                boolean found = keys.seekAtOrAfter(cursor, Long.MIN_VALUE);
+                while (found) {
+                    cursor.delete();
+                    found = cursor.next() && keys.isOwn(cursor);
+                }
 
-                if (cursor.get(keyBuf, GetOp.MDB_SET_RANGE)) {
-                    do {
-                        keyBuf.flip();
-                        byte[] keyBytes = new byte[keyBuf.remaining()];
-                        keyBuf.get(keyBytes);
-                        String currentKey = new String(keyBytes, UTF_8);
-
-                        if (!currentKey.startsWith(keyPrefix)) {
-                            break;
-                        }
-
+                found = keys.seekLegacy(cursor);
+                while (found) {
+                    if (keys.legacySequence(cursor) != null) {
                         cursor.delete();
-
-                    } while (cursor.next());
+                    }
+                    found = cursor.next() && keys.isInLegacyRange(cursor);
                 }
             }
             txn.commit();
@@ -280,47 +241,18 @@ public class LmdbSnapshotStore<S extends Serializable> implements SnapshotStore<
 
     // Private helper methods
 
-    private void cleanupOldSnapshots() throws IOException {
-        List<SnapshotEntry<S>> allSnapshots = getAllSnapshots();
-
-        if (allSnapshots.size() > maxSnapshotsToKeep) {
-            // Sort by sequence number (should already be sorted, but ensure)
-            allSnapshots.sort((a, b) -> Long.compare(a.getSequenceNumber(), b.getSequenceNumber()));
-
-            // Delete oldest snapshots
-            int toDelete = allSnapshots.size() - maxSnapshotsToKeep;
-            for (int i = 0; i < toDelete; i++) {
-                deleteSnapshot(allSnapshots.get(i).getSequenceNumber());
+    /** Deletes all but the newest snapshots, as set by {@link #setMaxSnapshotsToKeep}. */
+    private void deleteOldSnapshots(Txn<ByteBuffer> txn) {
+        List<Long> sequences = new ArrayList<>();
+        try (Cursor<ByteBuffer> cursor = db.openCursor(txn)) {
+            boolean found = keys.seekAtOrAfter(cursor, Long.MIN_VALUE);
+            while (found) {
+                sequences.add(keys.sequence(cursor));
+                found = cursor.next() && keys.isOwn(cursor);
             }
-
-            logger.debug("Cleaned up {} old snapshots for actor {}", toDelete, actorId);
         }
-    }
-
-    private Optional<SnapshotEntry<S>> extractSnapshotFromCursor(Cursor<ByteBuffer> cursor) {
-        try {
-            ByteBuffer keyBuf = cursor.key();
-            byte[] keyBytes = new byte[keyBuf.remaining()];
-            keyBuf.get(keyBytes);
-            String currentKey = new String(keyBytes, UTF_8);
-
-            // Verify this is our actor's snapshot
-            if (!currentKey.startsWith(keyPrefix)) {
-                return Optional.empty();
-            }
-
-            // Read value
-            ByteBuffer valBuf = cursor.val();
-            byte[] valBytes = new byte[valBuf.remaining()];
-            valBuf.get(valBytes);
-
-            // Deserialize
-            SnapshotEntry<S> snapshot = deserializeSnapshot(valBytes);
-            return Optional.of(snapshot);
-
-        } catch (Exception e) {
-            logger.error("Failed to extract snapshot from cursor", e);
-            return Optional.empty();
+        for (int i = 0; i < sequences.size() - maxSnapshotsToKeep; i++) {
+            db.delete(txn, keys.key(sequences.get(i)));
         }
     }
 

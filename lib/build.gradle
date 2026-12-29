@@ -125,8 +125,10 @@ tasks.withType(JavaExec).configureEach {
 }
 
 tasks.named('test') {
-    // Use JUnit Platform for unit tests.
-    jvmArgs(['--enable-preview'])
+    // Use JUnit Platform for unit tests. The LMDB test needs the opened packages.
+    jvmArgs(['--enable-preview',
+             '--add-opens', 'java.base/java.nio=ALL-UNNAMED',
+             '--add-opens', 'java.base/sun.nio.ch=ALL-UNNAMED'])
     // Run the forked test JVM in a UTF-8 locale so that sun.jnu.encoding is UTF-8.
     // Without this, on hosts whose OS locale is POSIX/C the file-path encoding defaults to
     // ASCII, and persisting an actor whose id contains non-ASCII/emoji characters throws

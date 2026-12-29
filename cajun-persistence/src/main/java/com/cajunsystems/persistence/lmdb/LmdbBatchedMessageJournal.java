@@ -8,7 +8,6 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.io.Serializable;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -73,23 +72,7 @@ public class LmdbBatchedMessageJournal<M extends Serializable> implements Batche
         // Execute the whole batch in a single async task and a single LMDB txn
         return CompletableFuture.supplyAsync(() -> {
             try {
-                // Determine starting sequence number
-                long latest = delegate.getLatestSequenceNumber();
-                long nextSeq = latest + 1;
-
-                List<JournalEntry<M>> entries = new ArrayList<>(messages.size());
-                List<Long> sequenceNumbers = new ArrayList<>(messages.size());
-
-                for (M message : messages) {
-                    long seq = nextSeq++;
-                    entries.add(new JournalEntry<>(seq, this.actorId, message));
-                    sequenceNumbers.add(seq);
-                }
-
-                // Single LMDB write transaction for the whole batch
-                delegate.appendBatch(entries);
-
-                return sequenceNumbers;
+                return delegate.appendMessages(messages);
             } catch (IOException e) {
                 logger.error("Failed to append LMDB batch for actor {}", actorId, e);
                 throw new CompletionException(e);

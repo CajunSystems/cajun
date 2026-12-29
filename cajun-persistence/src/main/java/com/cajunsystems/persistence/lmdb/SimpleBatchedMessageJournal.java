@@ -54,18 +54,13 @@ public class SimpleBatchedMessageJournal<M> implements BatchedMessageJournal<M> 
 
     @Override
     public CompletableFuture<List<Long>> appendBatch(String actorId, List<M> messages) {
-        List<CompletableFuture<Long>> futures = new ArrayList<>(messages.size());
+        // One after another: appends started together could be written in any order
+        List<Long> result = new ArrayList<>(messages.size());
+        CompletableFuture<Void> last = CompletableFuture.completedFuture(null);
         for (M message : messages) {
-            futures.add(delegate.append(actorId, message));
+            last = last.thenCompose(v -> delegate.append(actorId, message)).thenAccept(result::add);
         }
-        CompletableFuture<Void> all = CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]));
-        return all.thenApply(v -> {
-            List<Long> result = new ArrayList<>(futures.size());
-            for (CompletableFuture<Long> f : futures) {
-                result.add(f.join());
-            }
-            return result;
-        });
+        return last.thenApply(v -> result);
     }
 
     @Override

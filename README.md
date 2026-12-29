@@ -1981,7 +1981,11 @@ The actor system uses `FileSystemPersistenceProvider` by default if no custom pr
 
 #### LMDB Persistence (Recommended for Production)
 
-Cajun includes LMDB support for high-performance persistence scenarios:
+Cajun includes LMDB support for high-performance persistence scenarios. LMDB needs these JVM flags on Java 21:
+
+```
+--add-opens java.base/java.nio=ALL-UNNAMED --add-opens java.base/sun.nio.ch=ALL-UNNAMED
+```
 
 ```java
 // Configure LMDB persistence provider
@@ -1999,7 +2003,7 @@ ActorSystemPersistenceHelper.persistence(actorSystem)
 // Create stateful actors with LMDB persistence
 Pid actor = system.statefulActorOf(MyHandler.class, initialState)
     .withPersistence(
-        lmdbProvider.createMessageJournal("my-actor"),
+        lmdbProvider.createBatchedMessageJournal("my-actor"),
         lmdbProvider.createSnapshotStore("my-actor")
     )
     .spawn();

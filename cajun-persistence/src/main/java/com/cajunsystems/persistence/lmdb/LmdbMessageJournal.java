@@ -15,7 +15,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 
 import static java.nio.ByteBuffer.allocateDirect;
-import static java.nio.charset.StandardCharsets.UTF_8;
 
 /**
  * LMDB-based message journal for high-performance event sourcing.
@@ -27,7 +26,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
  * - Memory-mapped for zero-copy reads
  * - Automatic crash recovery (ACID)
  *
- * Key format: "actor:{actorId}:seq:{sequenceNumber}"
+ * Key format: see {@link LmdbKeys}
  * Value format: Serialized JournalEntry
  *
  * @param <T> The type of messages stored
@@ -39,17 +38,17 @@ public class LmdbMessageJournal<T extends Serializable> implements MessageJourna
     private final String actorId;
     private final Env<ByteBuffer> env;
     private final Dbi<ByteBuffer> db;
-    private final String keyPrefix;
+    private final LmdbKeys keys;
+    private volatile boolean legacyReported = false;
 
     // Buffer pools for better performance
-    private static final int KEY_BUFFER_SIZE = 256;
     private static final int VALUE_BUFFER_SIZE = 64 * 1024; // 64KB
 
     public LmdbMessageJournal(String actorId, Env<ByteBuffer> env, Dbi<ByteBuffer> db) {
         this.actorId = actorId;
         this.env = env;
         this.db = db;
-        this.keyPrefix = "actor:" + actorId + ":seq:";
+        this.keys = new LmdbKeys(actorId, "seq");
     }
 
     // Async MessageJournal API
@@ -59,10 +58,7 @@ public class LmdbMessageJournal<T extends Serializable> implements MessageJourna
         // This journal instance is already bound to a specific actorId; ignore parameter
         return CompletableFuture.supplyAsync(() -> {
             try {
-                long nextSeq = getLatestSequenceNumber() + 1;
-                JournalEntry<T> entry = new JournalEntry<>(nextSeq, this.actorId, message);
-                append(entry);
-                return nextSeq;
+                return appendMessages(List.of(message)).get(0);
             } catch (IOException e) {
                 throw new CompletionException(e);
             }
@@ -103,35 +99,40 @@ public class LmdbMessageJournal<T extends Serializable> implements MessageJourna
         });
     }
 
-    public void append(JournalEntry<T> entry) throws IOException {
-        ByteBuffer keyBuf = allocateDirect(KEY_BUFFER_SIZE);
-        ByteBuffer valBuf = allocateDirect(VALUE_BUFFER_SIZE);
-
-        try {
-            // Serialize key
-            String key = keyPrefix + entry.getSequenceNumber();
-            keyBuf.put(key.getBytes(UTF_8)).flip();
-
-            // Serialize value
-            byte[] valueBytes = serializeEntry(entry);
-            if (valueBytes.length > VALUE_BUFFER_SIZE) {
-                throw new JournalException.EntryTooLargeException(valueBytes.length, VALUE_BUFFER_SIZE);
+    /**
+     * Appends messages after the last one, in a single transaction.
+     *
+     * @return the sequence numbers given to the messages
+     */
+    List<Long> appendMessages(List<T> messages) throws IOException {
+        if (messages.isEmpty()) {
+            return List.of();
+        }
+        // LMDB runs one write transaction at a time, so no other append can take the same numbers
+        try (Txn<ByteBuffer> txn = env.txnWrite()) {
+            long next = findLatestSequenceNumber(txn) + 1;
+            List<Long> sequenceNumbers = new ArrayList<>(messages.size());
+            for (T message : messages) {
+                put(txn, new JournalEntry<>(next, actorId, message));
+                sequenceNumbers.add(next++);
             }
-            valBuf.put(valueBytes).flip();
-
-            // Write to LMDB with transaction
-            try (Txn<ByteBuffer> txn = env.txnWrite()) {
-                db.put(txn, keyBuf, valBuf);
-                txn.commit();
-            }
-
+            txn.commit();
+            return sequenceNumbers;
         } catch (JournalException e) {
             throw e; // Re-throw JournalExceptions as-is
         } catch (Exception e) {
-            throw new JournalException.TransactionFailedException("Failed to append journal entry for actor " + actorId, e);
+            throw new JournalException.TransactionFailedException("Failed to append to journal for actor " + actorId, e);
         }
     }
 
+    public void append(JournalEntry<T> entry) throws IOException {
+        appendBatch(List.of(entry));
+    }
+
+    /**
+     * Writes entries under their own sequence numbers, in a single transaction. An entry that already
+     * has one of these numbers is replaced.
+     */
     public void appendBatch(List<JournalEntry<T>> entries) throws IOException {
         if (entries.isEmpty()) {
             return;
@@ -139,21 +140,7 @@ public class LmdbMessageJournal<T extends Serializable> implements MessageJourna
 
         try (Txn<ByteBuffer> txn = env.txnWrite()) {
             for (JournalEntry<T> entry : entries) {
-                ByteBuffer keyBuf = allocateDirect(KEY_BUFFER_SIZE);
-                ByteBuffer valBuf = allocateDirect(VALUE_BUFFER_SIZE);
-
-                // Serialize key
-                String key = keyPrefix + entry.getSequenceNumber();
-                keyBuf.put(key.getBytes(UTF_8)).flip();
-
-                // Serialize value
-                byte[] valueBytes = serializeEntry(entry);
-                if (valueBytes.length > VALUE_BUFFER_SIZE) {
-                    throw new JournalException.EntryTooLargeException(valueBytes.length, VALUE_BUFFER_SIZE);
-                }
-                valBuf.put(valueBytes).flip();
-
-                db.put(txn, keyBuf, valBuf);
+                put(txn, entry);
             }
             txn.commit();
         } catch (JournalException e) {
@@ -163,41 +150,23 @@ public class LmdbMessageJournal<T extends Serializable> implements MessageJourna
         }
     }
 
+    private void put(Txn<ByteBuffer> txn, JournalEntry<T> entry) throws IOException {
+        byte[] valueBytes = serializeEntry(entry);
+        if (valueBytes.length > VALUE_BUFFER_SIZE) {
+            throw new JournalException.EntryTooLargeException(valueBytes.length, VALUE_BUFFER_SIZE);
+        }
+        db.put(txn, keys.key(entry.getSequenceNumber()), allocateDirect(valueBytes.length).put(valueBytes).flip());
+    }
+
     public List<JournalEntry<T>> readFrom(long fromSequenceNumber) throws IOException {
         List<JournalEntry<T>> entries = new ArrayList<>();
 
-        try (Txn<ByteBuffer> txn = env.txnRead()) {
-            // Position cursor at start key
-            String startKey = keyPrefix + fromSequenceNumber;
-            ByteBuffer keyBuf = allocateDirect(KEY_BUFFER_SIZE);
-            keyBuf.put(startKey.getBytes(UTF_8)).flip();
-
-            try (Cursor<ByteBuffer> cursor = db.openCursor(txn)) {
-                // Seek to start position or next key
-                if (cursor.get(keyBuf, GetOp.MDB_SET_RANGE)) {
-                    do {
-                        // Check if key still belongs to this actor
-                        keyBuf.flip();
-                        byte[] keyBytes = new byte[keyBuf.remaining()];
-                        keyBuf.get(keyBytes);
-                        String currentKey = new String(keyBytes, UTF_8);
-
-                        if (!currentKey.startsWith(keyPrefix)) {
-                            // Reached different actor's entries
-                            break;
-                        }
-
-                        // Read value
-                        ByteBuffer valBuf = cursor.val();
-                        byte[] valBytes = new byte[valBuf.remaining()];
-                        valBuf.get(valBytes);
-
-                        // Deserialize entry
-                        JournalEntry<T> entry = deserializeEntry(valBytes);
-                        entries.add(entry);
-
-                    } while (cursor.next());
-                }
+        try (Txn<ByteBuffer> txn = env.txnRead();
+             Cursor<ByteBuffer> cursor = db.openCursor(txn)) {
+            boolean found = keys.seekAtOrAfter(cursor, fromSequenceNumber);
+            while (found) {
+                entries.add(deserializeEntry(LmdbKeys.bytes(cursor.val())));
+                found = cursor.next() && keys.isOwn(cursor);
             }
         } catch (Exception e) {
             throw new IOException("Failed to read journal entries for actor " + actorId, e);
@@ -210,75 +179,65 @@ public class LmdbMessageJournal<T extends Serializable> implements MessageJourna
         return readFrom(0);
     }
 
+    /**
+     * Gets the sequence number of the last entry, or -1 if there are none.
+     */
     public long getLatestSequenceNumber() throws IOException {
         try (Txn<ByteBuffer> txn = env.txnRead()) {
-            try (Cursor<ByteBuffer> cursor = db.openCursor(txn)) {
-                // Position cursor at last key for this actor
-                String endKey = keyPrefix + Long.MAX_VALUE;
-                ByteBuffer keyBuf = allocateDirect(KEY_BUFFER_SIZE);
-                keyBuf.put(endKey.getBytes(UTF_8)).flip();
-
-                if (cursor.get(keyBuf, GetOp.MDB_SET_RANGE)) {
-                    // Go back one if we overshot
-                    if (cursor.prev()) {
-                        keyBuf.flip();
-                        byte[] keyBytes = new byte[keyBuf.remaining()];
-                        keyBuf.get(keyBytes);
-                        String currentKey = new String(keyBytes, UTF_8);
-
-                        if (currentKey.startsWith(keyPrefix)) {
-                            String seqStr = currentKey.substring(keyPrefix.length());
-                            return Long.parseLong(seqStr);
-                        }
-                    }
-                } else if (cursor.last()) {
-                    // No exact match, check last entry
-                    ByteBuffer kb = cursor.key();
-                    byte[] keyBytes = new byte[kb.remaining()];
-                    kb.get(keyBytes);
-                    String currentKey = new String(keyBytes, UTF_8);
-
-                    if (currentKey.startsWith(keyPrefix)) {
-                        String seqStr = currentKey.substring(keyPrefix.length());
-                        return Long.parseLong(seqStr);
-                    }
-                }
-            }
+            return findLatestSequenceNumber(txn);
         } catch (Exception e) {
-            logger.debug("No journal entries found for actor {}", actorId);
+            // Not reported as "no entries": the actor would start again from sequence 0
+            throw new IOException("Failed to read the latest sequence number for actor " + actorId, e);
         }
+    }
 
-        return -1; // No entries
+    private long findLatestSequenceNumber(Txn<ByteBuffer> txn) {
+        try (Cursor<ByteBuffer> cursor = db.openCursor(txn)) {
+            if (keys.seekAtOrBefore(cursor, Long.MAX_VALUE)) {
+                return keys.sequence(cursor);
+            }
+            return findLatestLegacySequenceNumber(cursor);
+        }
+    }
+
+    /**
+     * Entries written by older versions are never replayed, because some may have been overwritten.
+     * New entries are numbered after them, since an old snapshot can have any of their numbers.
+     */
+    private long findLatestLegacySequenceNumber(Cursor<ByteBuffer> cursor) {
+        long latest = -1;
+        boolean found = keys.seekLegacy(cursor);
+        while (found) {
+            Long sequence = keys.legacySequence(cursor);
+            if (sequence != null) {
+                latest = Math.max(latest, sequence);
+            }
+            found = cursor.next() && keys.isInLegacyRange(cursor);
+        }
+        if (latest >= 0 && !legacyReported) {
+            legacyReported = true;
+            logger.warn("Actor {} has LMDB journal entries from a version that could overwrite them. They will "
+                    + "not be replayed; recovery uses the latest snapshot.", actorId);
+        }
+        return latest;
     }
 
     public void deleteUpTo(long sequenceNumber) throws IOException {
         try (Txn<ByteBuffer> txn = env.txnWrite()) {
             try (Cursor<ByteBuffer> cursor = db.openCursor(txn)) {
-                String startKey = keyPrefix + "0";
-                ByteBuffer keyBuf = allocateDirect(KEY_BUFFER_SIZE);
-                keyBuf.put(startKey.getBytes(UTF_8)).flip();
+                boolean found = keys.seekAtOrAfter(cursor, Long.MIN_VALUE);
+                while (found && keys.sequence(cursor) <= sequenceNumber) {
+                    cursor.delete();
+                    found = cursor.next() && keys.isOwn(cursor);
+                }
 
-                if (cursor.get(keyBuf, GetOp.MDB_SET_RANGE)) {
-                    do {
-                        keyBuf.flip();
-                        byte[] keyBytes = new byte[keyBuf.remaining()];
-                        keyBuf.get(keyBytes);
-                        String currentKey = new String(keyBytes, UTF_8);
-
-                        if (!currentKey.startsWith(keyPrefix)) {
-                            break;
-                        }
-
-                        String seqStr = currentKey.substring(keyPrefix.length());
-                        long seq = Long.parseLong(seqStr);
-
-                        if (seq <= sequenceNumber) {
-                            cursor.delete();
-                        } else {
-                            break;
-                        }
-
-                    } while (cursor.next());
+                found = keys.seekLegacy(cursor);
+                while (found) {
+                    Long sequence = keys.legacySequence(cursor);
+                    if (sequence != null && sequence <= sequenceNumber) {
+                        cursor.delete();
+                    }
+                    found = cursor.next() && keys.isInLegacyRange(cursor);
                 }
             }
             txn.commit();
