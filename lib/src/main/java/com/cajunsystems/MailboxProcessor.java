@@ -331,6 +331,14 @@ public class MailboxProcessor<T> {
     }
 
     /**
+     * Whether another thread stopped this mailbox while the calling thread, which runs its loop, was
+     * handling a message. False if the handler stopped the actor itself.
+     */
+    boolean isLoopStoppedByOther() {
+        return stoppedByOther || (thread != null && Thread.currentThread() != thread);
+    }
+
+    /**
      * Returns true if the mailbox processor is running.
      */
     public boolean isRunning() {
@@ -490,6 +498,12 @@ public class MailboxProcessor<T> {
                         logger.error("Actor {} error processing message: {}", actorId, msg, e);
                         // The Supervisor handles reprocessing via its shouldReprocess flag
                         exceptionHandler.accept(msg, e);
+                    } finally {
+                        // An interrupt left behind by a handler would end the loop. stop() clears
+                        // `running` before it interrupts, so its interrupt is never discarded.
+                        if (Thread.interrupted() && !isLoopActive()) {
+                            Thread.currentThread().interrupt();
+                        }
                     }
                 }
             } catch (InterruptedException e) {

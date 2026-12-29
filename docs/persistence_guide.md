@@ -137,7 +137,7 @@ Pid actor = system.statefulActorOf(MyHandler.class, initialState)
     )
     .spawn();
 
-// For high-throughput scenarios, use the native batched journal
+// A batched journal; actors write to it one message at a time (see Message Order and Durability)
 BatchedMessageJournal<MyEvent> batchedJournal =
     provider.createBatchedMessageJournalSerializable("my-actor", 5000, 10);
 Pid highThroughputActor = system.statefulActorOf(MyHandler.class, initialState)
@@ -280,12 +280,32 @@ if (snapshot.isPresent()) {
 
 ---
 
+## Message Order and Durability
+
+A stateful actor handles one message at a time, in the order received. For each message it:
+
+1. writes the message to the journal and waits for the write to finish
+2. runs the handler, including any retries
+3. updates the state, and takes a snapshot if one is due
+
+A message is durable once step 1 is done, not when `tell` returns. Messages still in the mailbox are
+lost if the actor stops or the process exits. The file journal does not force writes to disk, so the
+most recent ones can also be lost in a power failure or operating system crash.
+
+If a message is interrupted by stopping the actor, a new actor with the same ID replays it from the
+journal. Calling `stop()` and then `start()` on the same actor object does not.
+
+The actor calls `flush()` on its journal after each message, so the batch size and delay of a
+`BatchedMessageJournal` do not affect it. They apply only to code that uses the journal directly.
+
+---
+
 ## Advanced Configuration
 
 ### Filesystem Optimizations
 
 ```java
-// Use batched journal for better write performance
+// Batching applies when your own code uses the journal, not to actors
 BatchedFileMessageJournal<MyMsg> journal = new BatchedFileMessageJournal<>(
     actorId,
     dataPath,
@@ -301,7 +321,7 @@ BatchedFileMessageJournal<MyMsg> journal = new BatchedFileMessageJournal<>(
 long mapSize = 100L * 1024 * 1024 * 1024; // 100GB
 LmdbPersistenceProvider provider = new LmdbPersistenceProvider(path, mapSize);
 
-// 2. Use native batched journal for high throughput
+// 2. Use the native batched journal when your own code calls appendBatch
 BatchedMessageJournal<MyEvent> journal = 
     provider.createBatchedMessageJournalSerializable("actor", 5000, 10);
 
@@ -487,7 +507,7 @@ long databaseSize = pageSize * numPages;
 ### Filesystem Issues
 
 **Problem**: Slow writes
-- **Solution**: Use `BatchedFileMessageJournal` instead of direct writes
+- **Solution**: Spread the work over more actors; each one writes its messages one at a time
 - **Solution**: Increase file system cache
 - **Solution**: Use faster storage (NVMe SSD)
 

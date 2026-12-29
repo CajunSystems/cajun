@@ -2004,7 +2004,7 @@ Pid actor = system.statefulActorOf(MyHandler.class, initialState)
     )
     .spawn();
 
-// For high-throughput scenarios, use the native batched journal
+// A batched journal; actors write to it one message at a time
 BatchedMessageJournal<MyEvent> batchedJournal =
     lmdbProvider.createBatchedMessageJournalSerializable("my-actor", 5000, 10);
 ```
