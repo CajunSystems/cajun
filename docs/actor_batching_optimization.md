@@ -10,7 +10,7 @@ The Cajun actor framework includes a powerful **mailbox batching** feature that 
 
 Each actor's `MailboxProcessor` operates in a processing loop that:
 
-1. **Polls** for the first message from the mailbox (with 1ms timeout)
+1. **Polls** for the first message from the mailbox (parking until one arrives)
 2. **Drains** additional messages up to `batchSize - 1` from the mailbox
 3. **Processes** all messages in the batch sequentially
 4. **Repeats** the cycle

@@ -9,6 +9,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import java.io.Serializable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -55,6 +56,10 @@ public class BackpressureStatefulActorTest {
         if (actorSystem != null) {
             actorSystem.shutdown();
         }
+        // The mock journal runs handlers on the JVM's common pool, where they outlive the actor
+        // system. Left there, they starve whichever test class runs next.
+        assertTrue(ForkJoinPool.commonPool().awaitQuiescence(30, TimeUnit.SECONDS),
+                "Handlers should finish before the next test");
     }
 
     /**
@@ -134,6 +139,9 @@ public class BackpressureStatefulActorTest {
         
         // Now we should definitely have some rejections
         assertTrue(rejectedCount > 0, "Some messages should be rejected due to backpressure");
+
+        // Let the backlog finish quickly
+        actor.setProcessingDelay(0);
     }
     
     /**
@@ -249,7 +257,7 @@ public class BackpressureStatefulActorTest {
      */
     static class TestBackpressureActor extends StatefulActor<TestState, TestMessage> {
         private final AtomicInteger processedCount = new AtomicInteger(0);
-        private int processingDelay = 0;
+        private volatile int processingDelay = 0;
         
         public TestBackpressureActor(
                 ActorSystem system, 

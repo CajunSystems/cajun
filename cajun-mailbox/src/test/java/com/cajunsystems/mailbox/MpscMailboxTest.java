@@ -592,8 +592,61 @@ class MpscMailboxTest {
         producers.shutdown();
         producers.awaitTermination(1, TimeUnit.SECONDS);
     }
+
+    @Test
+    @org.junit.jupiter.api.Timeout(30)
+    void offerAlwaysWakesParkedConsumer() throws Exception {
+        // Each message is sent only after the last was consumed, so the consumer keeps parking.
+        // take() has no timeout to hide a lost wakeup: one would hang this test.
+        MpscMailbox<Integer> requests = new MpscMailbox<>();
+        MpscMailbox<Integer> replies = new MpscMailbox<>();
+        int rounds = 50_000;
+        Thread consumer = Thread.ofVirtual().start(() -> {
+            try {
+                for (int i = 0; i < rounds; i++) {
+                    replies.offer(requests.take());
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        for (int i = 0; i < rounds; i++) {
+            requests.offer(i);
+            assertEquals(i, replies.take());
+        }
+        consumer.join();
+    }
+
+    @Test
+    @org.junit.jupiter.api.Timeout(30)
+    void messagesAreRemovedOnceWhenAnotherThreadAlsoPolls() throws Exception {
+        // As when a sender drops the oldest message while the actor is reading
+        MpscMailbox<Integer> mailbox = new MpscMailbox<>(2);
+        int count = 500_000;
+        java.util.concurrent.atomic.AtomicIntegerArray seen = new java.util.concurrent.atomic.AtomicIntegerArray(count);
+        java.util.concurrent.atomic.AtomicInteger removed = new java.util.concurrent.atomic.AtomicInteger();
+        Runnable consumer = () -> {
+            while (removed.get() < count) {
+                Integer m = mailbox.poll();
+                if (m != null) {
+                    seen.incrementAndGet(m);
+                    removed.incrementAndGet();
+                }
+            }
+        };
+        Thread first = new Thread(consumer);
+        Thread second = new Thread(consumer);
+        first.setDaemon(true);
+        second.setDaemon(true);
+        first.start();
+        second.start();
+        for (int i = 0; i < count; i++) {
+            mailbox.offer(i);
+        }
+        first.join();
+        second.join();
+        for (int i = 0; i < count; i++) {
+            assertEquals(1, seen.get(i), "message " + i);
+        }
+    }
 }
-
-
-
-

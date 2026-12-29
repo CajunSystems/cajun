@@ -41,7 +41,7 @@ public class BackpressureManager<T> {
     // Thresholds
     private float warningThreshold = 0.7f;  // 70% capacity triggers WARNING state
     private float criticalThreshold = 0.8f; // 80% capacity triggers CRITICAL state
-    private float recoveryThreshold = 0.5f; // 50% capacity triggers RECOVERY state
+    private float recoveryThreshold = 0.2f; // below 20% capacity triggers RECOVERY state
 
     // State tracking
     private BackpressureState currentState = BackpressureState.NORMAL;
@@ -100,6 +100,15 @@ public class BackpressureManager<T> {
             this.config = config;
         }
 
+        if (this.config.getStrategy() != null) {
+            this.strategy = this.config.getStrategy();
+        }
+        if (this.config.getCustomHandler() != null) {
+            @SuppressWarnings("unchecked")
+            CustomBackpressureHandler<T> handler = (CustomBackpressureHandler<T>) this.config.getCustomHandler();
+            this.customHandler = handler;
+        }
+
         // Set thresholds from config
         float highWatermark = this.config.getHighWatermark();
         float lowWatermark = this.config.getLowWatermark();
@@ -118,7 +127,9 @@ public class BackpressureManager<T> {
         this.criticalThreshold = highWatermark;
         this.recoveryThreshold = lowWatermark;
 
-        // Default warning threshold to midpoint between normal and critical if not set
+        this.warningThreshold = this.config.getWarningThreshold();
+
+        // Fall back to the midpoint between recovery and critical if the warning threshold is unusable
         if (this.warningThreshold <= 0 || this.warningThreshold >= this.criticalThreshold) {
             this.warningThreshold = (this.criticalThreshold + this.recoveryThreshold) / 2;
         }
@@ -146,6 +157,19 @@ public class BackpressureManager<T> {
 
         // Set enabled flag last to ensure all configuration is complete
         this.enabled = true;
+    }
+
+    /**
+     * Returns a copy of the current configuration, including anything set directly on this
+     * manager.
+     */
+    synchronized BackpressureConfig getConfigCopy() {
+        BackpressureConfig copy = config != null ? new BackpressureConfig(config) : new BackpressureConfig();
+        return copy.setStrategy(strategy)
+                .setCustomHandler(customHandler)
+                .setWarningThreshold(warningThreshold)
+                .setCriticalThreshold(criticalThreshold)
+                .setRecoveryThreshold(recoveryThreshold);
     }
 
     /**

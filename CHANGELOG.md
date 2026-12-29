@@ -5,6 +5,40 @@ All notable changes to the Cajun actor system will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **`tell` silently dropped messages once a mailbox was full** (10,000 waiting by default). A
+  sender outside the actor system now waits for space. After 30 seconds without space, or if
+  interrupted, `tell` throws the new `MailboxFullException`; `ask` waits no longer than its own
+  timeout. Messages sent by actors and delayed messages never wait: they are queued beyond the
+  mailbox's limit, so actors cannot deadlock on each other. Actors configured with `DROP_NEW` or
+  `DROP_OLDEST` still drop.
+- **`tellWithOptions` returned `true` for messages dropped by a full mailbox.** It now returns
+  `false`, within the timeout given in its options.
+- **`BackpressureConfig.setStrategy` was ignored** when passed at spawn; every actor used `BLOCK`.
+  Custom handlers in the config were ignored too. `configureBackpressure` now changes only the
+  settings it is given, instead of resetting the others to their defaults.
+- **Backpressure thresholds were ignored.** The warning, critical and recovery thresholds had no
+  effect; only the high and low watermarks did. All now apply. The critical threshold and the high
+  watermark are one setting, as are the recovery threshold and the low watermark: the last value set
+  wins, and the defaults remain 0.8 and 0.2.
+- **`MpscMailbox` could lose or duplicate messages** when a sender dropped the oldest message, or
+  the actor was stopped, while the actor was reading.
+- **The actor system's `MailboxConfig` was ignored** by `actorOf`/`statefulActorOf`, and sizes
+  below 10,000 were raised to 10,000 for `IO_BOUND` (default) actors. `CPU_BOUND` actors use
+  `MpscMailbox`, which remains unbounded.
+- **`MpscMailbox` did not wake a waiting actor**, adding about 1 ms per message. `lib` carried an
+  outdated copy of the class that shadowed the one in `cajun-mailbox`; the copy is removed.
+- **Idle actors polled their mailbox every millisecond.** They now park until a message arrives.
+  Custom `Mailbox` implementations must have a working, interruptible `take()`.
+- **Each actor registered a logger that was never released**, slowing every later spawn. Actors now
+  log to their class's logger with an `[actorId]` prefix; the logger name no longer contains the
+  actor ID.
+- **An `ESCALATE` → parent-`RESTART` left two threads processing one mailbox**, and a self-`RESTART`
+  could reorder messages or deadlock on a full mailbox.
+
 ## [0.7.2] - 2026-07-25
 
 ### Fixed

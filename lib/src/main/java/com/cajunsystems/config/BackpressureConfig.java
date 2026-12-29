@@ -22,8 +22,6 @@ public class BackpressureConfig {
     private float highWatermark;
     private float lowWatermark;
     private float warningThreshold = 0.7f;
-    private float criticalThreshold = 0.9f;
-    private float recoveryThreshold = 0.5f;
     private BackpressureStrategy strategy = BackpressureStrategy.BLOCK;
     private CustomBackpressureHandler<?> customHandler;
     private int maxEventsToKeep = 20;
@@ -40,12 +38,29 @@ public class BackpressureConfig {
         this.highWatermark = DEFAULT_HIGH_WATERMARK;
         this.lowWatermark = DEFAULT_LOW_WATERMARK;
         this.warningThreshold = 0.7f;
-        this.criticalThreshold = 0.9f;
-        this.recoveryThreshold = 0.5f;
         this.strategy = BackpressureStrategy.BLOCK;
         this.customHandler = null;
         this.maxEventsToKeep = 20;
         this.maxCapacity = Integer.MAX_VALUE;
+    }
+
+    /**
+     * Creates a copy of another BackpressureConfig.
+     *
+     * @param other The configuration to copy
+     */
+    public BackpressureConfig(BackpressureConfig other) {
+        this.minCapacity = other.minCapacity;
+        this.metricsUpdateIntervalMs = other.metricsUpdateIntervalMs;
+        this.growthFactor = other.growthFactor;
+        this.shrinkFactor = other.shrinkFactor;
+        this.highWatermark = other.highWatermark;
+        this.lowWatermark = other.lowWatermark;
+        this.warningThreshold = other.warningThreshold;
+        this.strategy = other.strategy;
+        this.customHandler = other.customHandler;
+        this.maxEventsToKeep = other.maxEventsToKeep;
+        this.maxCapacity = other.maxCapacity;
     }
 
     /**
@@ -170,6 +185,8 @@ public class BackpressureConfig {
     
     /**
      * Sets the warning threshold at which the actor signals a warning state.
+     * If it is not below the critical threshold, the midpoint between the recovery and critical
+     * thresholds is used instead.
      * 
      * @param warningThreshold The warning threshold (0.0 to 1.0)
      * @return This BackpressureConfig instance
@@ -190,12 +207,13 @@ public class BackpressureConfig {
     
     /**
      * Sets the critical threshold at which the actor signals a critical state.
+     * This is the same setting as {@link #setHighWatermark}; the last value set applies.
      * 
      * @param criticalThreshold The critical threshold (0.0 to 1.0)
      * @return This BackpressureConfig instance
      */
     public BackpressureConfig setCriticalThreshold(float criticalThreshold) {
-        this.criticalThreshold = criticalThreshold;
+        this.highWatermark = criticalThreshold;
         return this;
     }
     
@@ -205,17 +223,18 @@ public class BackpressureConfig {
      * @return The critical threshold
      */
     public float getCriticalThreshold() {
-        return criticalThreshold;
+        return highWatermark;
     }
     
     /**
      * Sets the recovery threshold at which the actor returns to a normal state.
+     * This is the same setting as {@link #setLowWatermark}; the last value set applies.
      * 
      * @param recoveryThreshold The recovery threshold (0.0 to 1.0)
      * @return This BackpressureConfig instance
      */
     public BackpressureConfig setRecoveryThreshold(float recoveryThreshold) {
-        this.recoveryThreshold = recoveryThreshold;
+        this.lowWatermark = recoveryThreshold;
         return this;
     }
     
@@ -225,7 +244,7 @@ public class BackpressureConfig {
      * @return The recovery threshold
      */
     public float getRecoveryThreshold() {
-        return recoveryThreshold;
+        return lowWatermark;
     }
     
     /**

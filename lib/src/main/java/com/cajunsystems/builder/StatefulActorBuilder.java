@@ -62,7 +62,6 @@ public class StatefulActorBuilder<State, Message> {
         this.handler = handler;
         this.handlerClass = handlerClass;
         this.initialState = initialState;
-        this.mailboxConfig = new ResizableMailboxConfig();
         // Don't set default ID here - will be generated at spawn time
     }
     
@@ -130,6 +129,7 @@ public class StatefulActorBuilder<State, Message> {
     
     /**
      * Sets the mailbox configuration for the actor.
+     * If not specified, the actor uses the system's mailbox configuration.
      * 
      * @param mailboxConfig The mailbox configuration
      * @return This builder for method chaining
@@ -284,9 +284,6 @@ public class StatefulActorBuilder<State, Message> {
         MailboxProvider<Message> mpToUse = (this.mailboxProvider != null)
                                            ? this.mailboxProvider
                                            : system.getMailboxProvider();
-        ResizableMailboxConfig mbConfigToUse = (this.mailboxConfig != null)
-                                                ? this.mailboxConfig
-                                                : new ResizableMailboxConfig(); // Or pass null and let Actor constructor use system.getMailboxConfig()
 
         if (customPersistence) {
             actor = new StatefulHandlerActor<>(
@@ -297,7 +294,7 @@ public class StatefulActorBuilder<State, Message> {
                     messageJournal,
                     snapshotStore,
                     backpressureConfig,
-                    mbConfigToUse, // Use effective mailbox config
+                    mailboxConfig, // Null means: use the system's MailboxConfig
                     tpfToUse,      // Use effective TPF
                     mpToUse        // Use effective MP
             );
@@ -308,7 +305,7 @@ public class StatefulActorBuilder<State, Message> {
                     handler,
                     initialState,
                     backpressureConfig,
-                    mbConfigToUse, // Use effective mailbox config
+                    mailboxConfig, // Null means: use the system's MailboxConfig
                     tpfToUse,      // Use effective TPF
                     mpToUse        // Use effective MP
             );

@@ -1020,14 +1020,30 @@ public class ActorSystem {
         String taskId = generateActorId();
         ScheduledFuture<?> future = delayScheduler.schedule(() -> {
             pendingDelayedMessages.remove(taskId);
-            routeMessage(actorId, message);
+            deliverFromTimer(() -> routeMessage(actorId, message));
         }, delay, timeUnit);
         pendingDelayedMessages.put(taskId, future);
     }
 
     /**
+     * Runs a delivery on a timer thread. The delivery never waits for space in a mailbox, which
+     * would hold up every other timer (delayed messages, ask timeouts, cluster heartbeats).
+     *
+     * @param delivery The delivery to run
+     */
+    protected final void deliverFromTimer(Runnable delivery) {
+        boolean previous = MailboxProcessor.enterNonBlockingSends();
+        try {
+            delivery.run();
+        } finally {
+            MailboxProcessor.exitNonBlockingSends(previous);
+        }
+    }
+
+    /**
      * Sends a message to the target actor and returns a CompletableFuture that will be completed with the reply.
      * This implementation uses a promise-based approach without spawning temporary actors.
+     * If the target's mailbox is full, this call waits for space, but no longer than the timeout.
      *
      * @param target The Pid of the target actor.
      * @param message The message to send.
@@ -1062,11 +1078,9 @@ public class ActorSystem {
             // Send the message with the request ID as replyTo
             Actor<?> targetActor = getActor(target);
             if (targetActor != null) {
-                // Create the ask payload with the message and request ID
-                AskPayload<RequestMessage> askMessage = new AskPayload<>(message, requestId);
-
-                // Use the more general routeMessage method which handles type casting properly
-                routeMessage(target.actorId(), askMessage);
+                // The target is local: deliver directly, with the request ID as the sender
+                ((Actor<Object>) targetActor).tell(
+                        new MessageWithSender<>(message, requestId), timeout.toMillis());
             } else {
                 // Target actor not found - clean up and fail
                 pendingAskRequests.remove(requestId);

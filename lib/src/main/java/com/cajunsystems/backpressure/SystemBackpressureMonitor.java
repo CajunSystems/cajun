@@ -7,6 +7,7 @@ import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import com.cajunsystems.Pid;
@@ -136,7 +137,8 @@ public class SystemBackpressureMonitor {
      * @param <T> The type of messages processed by the actor
      * @param pid The PID of the actor to send the message to
      * @param message The message to send
-     * @param options Options for handling backpressure
+     * @param options Options for handling backpressure. The call returns within their timeout, or at
+     *                once if they do not ask to block.
      * @return true if the message was accepted, false otherwise
      * @throws IllegalArgumentException if the actor does not exist
      */
@@ -144,52 +146,29 @@ public class SystemBackpressureMonitor {
     public <T> boolean tellWithOptions(Pid pid, T message, BackpressureSendOptions options) {
         Actor<T> actor = getActorOrThrow(pid);
         
-        if (actor.getBackpressureManager() == null) { // Check if backpressure is configured via manager presence
-            // When backpressure is disabled, send through the actor's PID
-            pid.tell(message);
-            return true;
-        }
-        
-        BackpressureManager<T> manager = getBackpressureManager(pid);
-        
+        long deadline = System.nanoTime()
+                + (options.isBlockUntilAccepted() ? options.getTimeout().toNanos() : 0);
+
         // Check if message should be handled by strategy
-        if (manager.isBackpressureActive()) {
-            boolean accept = manager.handleMessage(message, options);
-            if (!accept) {
-                // If not accepted and we don't want to block, return false
-                if (!options.isBlockUntilAccepted()) {
-                    return false;
-                }
-                
-                // Otherwise try with timeout
-                try {
-                    long timeoutMs = options.getTimeout().toMillis();
-                    long endTime = System.currentTimeMillis() + timeoutMs;
-                    
-                    while (System.currentTimeMillis() < endTime) {
-                        if (!manager.isBackpressureActive()) {
-                            // Send through the actor's PID
-                            pid.tell(message);
-                            return true;
-                        }
-                        
-                        // Wait a bit before retrying
-                        Thread.sleep(Math.min(10, timeoutMs));
+        BackpressureManager<T> manager = actor.getBackpressureManager();
+        if (manager != null && manager.isBackpressureActive() && !manager.handleMessage(message, options)) {
+            // Not accepted: wait for backpressure to clear, if the caller wants to
+            try {
+                while (manager.isBackpressureActive()) {
+                    long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+                    if (remainingMs <= 0) {
+                        return false;
                     }
-                    
-                    // Timeout expired and backpressure is still active
-                    return false;
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    return false;
+                    Thread.sleep(Math.min(10, remainingMs));
                 }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
             }
         }
-        
-        // No backpressure or message accepted by strategy
-        // Send through the actor's PID
-        pid.tell(message);
-        return true;
+
+        // No backpressure or message accepted by strategy. The mailbox may still be full.
+        return actor.offer(message, Duration.ofNanos(Math.max(0, deadline - System.nanoTime())));
     }
     
     /**
