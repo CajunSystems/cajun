@@ -331,6 +331,14 @@ public class MailboxProcessor<T> {
     }
 
     /**
+     * Whether another thread stopped this mailbox while the calling thread, which runs its loop, was
+     * handling a message. False if the handler stopped the actor itself.
+     */
+    boolean isLoopStoppedByOther() {
+        return stoppedByOther || (thread != null && Thread.currentThread() != thread);
+    }
+
+    /**
      * Returns true if the mailbox processor is running.
      */
     public boolean isRunning() {

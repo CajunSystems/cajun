@@ -511,6 +511,13 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
         }
     }
 
+    // How long stopping waits for snapshots to be saved, so that one that never is cannot block it
+    private volatile long snapshotWaitMs = 10_000;
+
+    void setSnapshotWaitMs(long snapshotWaitMs) {
+        this.snapshotWaitMs = snapshotWaitMs;
+    }
+
     // CompletableFuture that completes when this actor's persistence executor has shut down
     private final CompletableFuture<Void> persistenceShutdownFuture = new CompletableFuture<>();
     
@@ -538,24 +545,23 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
 
         // Wait for snapshots still being saved: one that fails sets stateChanged again, and a new actor
         // with this ID must not read one that is half written
-        pendingSnapshots.join();
+        if (!awaitSnapshot(pendingSnapshots)) {
+            stateChanged = true; // It may not have been saved
+        }
 
         // Ensure the final state is persisted before stopping
         if (stateInitialized && currentState.get() != null) {
             if (stateChanged) {
                 // Take a final snapshot and wait for it to complete
                 logger.debug("Taking final snapshot for actor {} before shutdown", actorId);
-                try {
-                    takeSnapshot().join();
-                } catch (Exception e) {
-                    logger.error("Error taking snapshot for actor {}", actorId, e);
-                    metrics.errorOccurred();
-                }
+                awaitSnapshot(takeSnapshot());
             }
         }
         
         // Shutdown the persistence executor
         logger.debug("Shutting down persistence executor for actor {}", actorId);
+        // The field can hold a new executor by the time the monitor thread runs, if this actor is restarted
+        ExecutorService persistenceExecutor = this.persistenceExecutor;
         persistenceExecutor.shutdown();
         
         // Create a non-daemon thread for proper shutdown handling
@@ -605,6 +611,19 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
         shutdownMonitor.start();
     }
     
+    /** Waits a limited time for a snapshot to be saved. Returns false if it was not. */
+    private boolean awaitSnapshot(CompletableFuture<?> snapshot) {
+        try {
+            // Not get(timeout): an interrupted thread must wait too
+            snapshot.copy().orTimeout(snapshotWaitMs, TimeUnit.MILLISECONDS).join();
+            return true;
+        } catch (Exception e) {
+            logger.error("Actor {} stopped without knowing that a snapshot was saved", actorId, e);
+            metrics.errorOccurred();
+            return false;
+        }
+    }
+
     /**
      * Gets a CompletableFuture that completes when this actor's persistence executor has shut down.
      * This is useful for the ActorSystem to wait for all persistence operations to complete during shutdown.
@@ -718,6 +737,12 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
 
     /** Reports a failed message to the error hook and to supervision. */
     private void messageFailed(Message message, Throwable error, Throwable reported) {
+        if (isLoopStoppedByOther()) {
+            // Most likely the interrupt that stop() sends. Supervision could restart the actor while
+            // stop() is still running, or stop its parent.
+            logger.debug("Actor {} failed to handle a message while being stopped", actorId, error);
+            return;
+        }
         metrics.errorOccurred();
         try {
             errorHook.accept(error);
@@ -1173,8 +1198,9 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
         logger.debug("Taking snapshot for actor {} at sequence {}", actorId, sequence);
         CompletableFuture<Void> save;
         try {
-            save = snapshotStore.saveSnapshot(actorId, state, sequence);
-        } catch (Exception e) {
+            save = Objects.requireNonNull(snapshotStore.saveSnapshot(actorId, state, sequence),
+                    "The snapshot store returned null");
+        } catch (Throwable e) {
             // The message was handled; failing it here would make a retry apply it again
             save = CompletableFuture.failedFuture(e);
         }

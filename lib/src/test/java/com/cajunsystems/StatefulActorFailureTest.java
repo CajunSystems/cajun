@@ -255,6 +255,88 @@ class StatefulActorFailureTest {
         assertEquals(List.of(1, 2, 3), state(actor));
     }
 
+    /** Handles three messages, taking a snapshot after each with a store that fails in the given way. */
+    private void assertAppliedOnce(String id, java.util.function.Supplier<CompletableFuture<Void>> save) throws Exception {
+        MockSnapshotStore<List<Integer>> store = new MockSnapshotStore<>() {
+            @Override
+            public CompletableFuture<Void> saveSnapshot(String actorId, List<Integer> state, long sequence) {
+                return state.isEmpty() ? super.saveSnapshot(actorId, state, sequence) : save.get();
+            }
+        };
+        TestActor actor = new TestActor(system, id, new MockBatchedMessageJournal<>(), store);
+        actor.configureSnapshotStrategy(60_000, 1);
+        actor.start();
+        send(actor, 1, 3);
+        await(() -> state(actor).contains(3));
+        assertEquals(List.of(1, 2, 3), state(actor));
+    }
+
+    @Test
+    void aSnapshotStoreThatThrowsAnErrorDoesNotApplyAMessageTwice() throws Exception {
+        assertAppliedOnce("store-error", () -> {
+            throw new StackOverflowError("state too deep");
+        });
+    }
+
+    @Test
+    void aSnapshotStoreThatReturnsNullDoesNotApplyAMessageTwice() throws Exception {
+        assertAppliedOnce("store-null", () -> null);
+    }
+
+    @Test
+    void stopReturnsWhenASnapshotIsNeverSaved() throws Exception {
+        MockSnapshotStore<List<Integer>> store = new MockSnapshotStore<>() {
+            @Override
+            public CompletableFuture<Void> saveSnapshot(String actorId, List<Integer> state, long sequence) {
+                return state.size() == 1 ? new CompletableFuture<>() : super.saveSnapshot(actorId, state, sequence);
+            }
+        };
+        TestActor actor = new TestActor(system, "stuck", new MockBatchedMessageJournal<>(), store);
+        actor.setSnapshotWaitMs(200);
+        actor.configureSnapshotStrategy(60_000, 1);
+        actor.start();
+        send(actor, 1, 1);
+        await(() -> state(actor).size() == 1);
+        actor.configureSnapshotStrategy(60_000, 100);
+        send(actor, 2, 2);
+        await(() -> state(actor).size() == 2);
+
+        Thread stopper = Thread.ofVirtual().start(actor::stop);
+        assertTrue(stopper.join(java.time.Duration.ofSeconds(5)), "stop() is stuck");
+        // The state the stuck snapshot did not cover is still saved
+        assertEquals(List.of(1, 2), store.getSnapshot("stuck").getState());
+    }
+
+    @Test
+    void stoppingAnActorWhileItHandlesAMessageDoesNotEscalate() throws Exception {
+        TestActor grandparent = actor("grandparent");
+        grandparent.withSupervisionStrategy(SupervisionStrategy.STOP);
+        grandparent.start();
+        TestActor parent = actor("parent");
+        parent.withSupervisionStrategy(SupervisionStrategy.ESCALATE);
+        parent.setParent(grandparent);
+        grandparent.addChild(parent);
+        parent.start();
+        TestActor child = actor("child");
+        child.withRetryStrategy(new RetryStrategy(0, 10, 10, 1.0, ex -> true));
+        child.withSupervisionStrategy(SupervisionStrategy.ESCALATE);
+        child.setParent(parent);
+        parent.addChild(child);
+        CountDownLatch handling = new CountDownLatch(1);
+        child.before = (self, message) -> {
+            handling.countDown();
+            Thread.sleep(10_000);
+        };
+        child.start();
+        child.tell(1);
+        assertTrue(handling.await(5, TimeUnit.SECONDS));
+
+        child.stop();
+        Thread.sleep(300);
+        assertTrue(!child.isRunning(), "The child was restarted");
+        assertTrue(parent.isRunning(), "The parent was stopped too");
+    }
+
     @Test
     void truncationKeepsMessagesHandledWhileTheSnapshotWasSaved() throws Exception {
         List<Long> cutoffs = new CopyOnWriteArrayList<>();

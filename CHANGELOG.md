@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     actors. They are journaled when their turn comes, not when they arrive; stopping the actor
     discards them, as for other actors.
   - Stopping an actor interrupts a handler that is running, as for other actors.
+  - Stopping an actor waits up to 10 seconds for snapshots that are still being saved, then up to 10
+    more for the final one.
   - Messages sent from a handler now carry the actor as their sender.
 - **One failure could stop a stateful actor or change its state twice.** An `Error` in a retry, a
   retry predicate that throws and an `Error` while writing the journal are now reported like other

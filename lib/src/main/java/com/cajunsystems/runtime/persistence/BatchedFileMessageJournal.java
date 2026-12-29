@@ -129,7 +129,7 @@ public class BatchedFileMessageJournal<M> extends FileMessageJournal<M> implemen
             // If batch is full, flush it
             if (batch.size() >= maxBatchSize) {
                 flushBatch(actorId, batch);
-                pendingBatches.put(actorId, new ArrayList<>());
+                pendingBatches.remove(actorId);
             }
         } finally {
             lock.writeLock().unlock();
@@ -167,7 +167,7 @@ public class BatchedFileMessageJournal<M> extends FileMessageJournal<M> implemen
             // If batch is full or exceeds max size, flush it
             if (batch.size() >= maxBatchSize) {
                 flushBatch(actorId, batch);
-                pendingBatches.put(actorId, new ArrayList<>());
+                pendingBatches.remove(actorId);
             }
         } finally {
             lock.writeLock().unlock();
@@ -203,7 +203,7 @@ public class BatchedFileMessageJournal<M> extends FileMessageJournal<M> implemen
                 if (batch != null && !batch.isEmpty()) {
                     CompletableFuture<Void> future = flushBatch(actorId, batch);
                     flushFutures.add(future);
-                    pendingBatches.put(actorId, new ArrayList<>());
+                    pendingBatches.remove(actorId);
                 }
             } finally {
                 lock.writeLock().unlock();
@@ -330,7 +330,7 @@ public class BatchedFileMessageJournal<M> extends FileMessageJournal<M> implemen
             if (batch != null && !batch.isEmpty()) {
                 // This flushBatch is called under the actor's write lock already held.
                 flushBatch(actorId, new ArrayList<>(batch)).join(); // Make a copy to avoid CME if flushBatch modifies it
-                pendingBatches.put(actorId, new ArrayList<>()); // Clear the flushed batch
+                pendingBatches.remove(actorId); // Clear the flushed batch
             }
             return super.truncateBefore(actorId, upToSequenceNumber);
         } finally {
