@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Stateful actors handled several messages at once and lost state updates** (#39). They now
+  journal and handle one message at a time, in the order received, on the actor's own thread.
+  - A message that is being retried holds up the ones behind it.
+  - Each message is written to the journal at once instead of waiting for a batch to fill, so an idle
+    actor responds without the batch delay (100 ms by default). A busy actor with a file journal has
+    a lower peak rate than before.
+  - Waiting messages now stay in the mailbox, so its limit and backpressure apply to stateful
+    actors. They are journaled when their turn comes, not when they arrive; stopping the actor
+    discards them, as for other actors.
+- **Snapshots could delete journal entries they did not contain** in sync truncation mode, if more
+  messages were handled while the snapshot was being saved, or if saving it failed.
 - **`tell` silently dropped messages once a mailbox was full** (10,000 waiting by default). A
   sender outside the actor system now waits for space. After 30 seconds without space, or if
   interrupted, `tell` throws the new `MailboxFullException`; `ask` waits no longer than its own

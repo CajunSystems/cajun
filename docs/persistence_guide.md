@@ -280,6 +280,22 @@ if (snapshot.isPresent()) {
 
 ---
 
+## Message Order and Durability
+
+A stateful actor handles one message at a time, in the order received. For each message it:
+
+1. writes the message to the journal and waits for the write to finish
+2. runs the handler, including any retries
+3. updates the state, and takes a snapshot if one is due
+
+A message is durable once step 1 is done, not when `tell` returns. Messages still in the mailbox are
+lost if the actor stops or the process exits.
+
+The actor calls `flush()` on its journal after each message, so the batch size and delay of a
+`BatchedMessageJournal` do not affect it. They apply only to code that uses the journal directly.
+
+---
+
 ## Advanced Configuration
 
 ### Filesystem Optimizations

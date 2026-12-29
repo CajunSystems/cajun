@@ -3,10 +3,14 @@ package com.cajunsystems;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 
 import com.cajunsystems.config.BackpressureConfig;
@@ -26,8 +30,10 @@ import com.cajunsystems.persistence.filesystem.FileSystemTruncationDaemon;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
 /**
@@ -35,7 +41,7 @@ import java.util.function.Consumer;
  * StatefulActor extends the base Actor class by adding state management capabilities.
  * 
  * This implementation supports message persistence and replay for recovery using a hybrid approach:
- * - Messages are logged to a journal before processing
+ * - Messages are logged to a journal before processing, one at a time and in the order they arrive
  * - State snapshots are taken periodically
  * - Recovery uses the latest snapshot plus replay of subsequent messages
  *
@@ -64,11 +70,22 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
     private final AtomicLong lastProcessedSequence = new AtomicLong(-1);
     private final String actorId;
     private final State initialState;
-    private boolean stateInitialized = false;
-    private boolean stateChanged = false;
+    private volatile boolean stateInitialized = false;
+    private volatile boolean stateChanged = false;
     private long lastSnapshotTime = 0;
     private int changesSinceLastSnapshot = 0;
     private final PersistenceProvider persistenceProvider;
+
+    // Held while a message is handled. The mailbox loop already handles one message at a time; this
+    // also covers a retry, or a handler, that is still running when a stopped actor starts again.
+    private final ReentrantLock processingLock = new ReentrantLock();
+
+    // Guards currentState and lastProcessedSequence as a pair, so a snapshot never combines the state
+    // from one message with the sequence number of another
+    private final Object stateLock = new Object();
+
+    // How often a wait on the actor's thread re-checks whether the actor was stopped
+    private static final long WAIT_SLICE_MS = 100;
 
     // Truncation configuration (global default with per-actor override)
     private static volatile PersistenceTruncationConfig globalTruncationConfig =
@@ -107,8 +124,8 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
     // Error hook for custom error handling
     private Consumer<Throwable> errorHook = ex -> {};
 
-    // ThreadLocal to preserve sender context across async boundaries in stateful actors
-    // This is needed because async processing may happen on different threads
+    // Sender of the message being handled. Separate from the base class's context because retries run
+    // on the persistence executor.
     private final ThreadLocal<String> asyncSenderContext = new ThreadLocal<>();
 
     /**
@@ -589,139 +606,147 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
         super.handleException(message, exception);
     }
 
+    /**
+     * Journals the message, then handles it. Both finish, including any retries, before the actor
+     * takes its next message, so messages are handled one at a time and in the order they arrived.
+     */
     @Override
     protected final void receive(Message message) {
-        if (!stateInitialized) {
-            logger.debug("Actor {} received message before state was initialized, delaying processing", getActorId());
-            // Wait for state initialization to complete, then process the message
-            stateInitializationFuture.thenRun(() -> {
-                logger.debug("Actor {} processing delayed message after state initialization", getActorId());
-                // Re-deliver the message now that state is initialized
-                runActorCode(() -> tell(message));
-            }).exceptionally(ex -> {
-                logger.error("Error initializing state for actor {}", getActorId(), ex);
-                errorHook.accept(ex);
-                runActorCode(() -> handleException(message, ex));
-                metrics.errorOccurred();
-                return null;
-            });
-            return;
+        try {
+            Throwable initError = await(stateInitializationFuture);
+            if (initError != null) {
+                logger.error("Error initializing state for actor {}", getActorId(), initError);
+                messageFailed(message, initError, initError);
+                return;
+            }
+
+            metrics.messageReceived();
+            long startTime = System.nanoTime();
+
+            // First, journal the message
+            CompletableFuture<Long> append = messageJournal.append(actorId, message);
+            if (!append.isDone()) {
+                // Nothing else will join this batch while we wait, so do not wait for it to fill
+                messageJournal.flush();
+            }
+            Throwable journalError = await(append);
+            if (journalError != null) {
+                logger.error("Error journaling message for actor {}", actorId, journalError);
+                messageFailed(message, journalError, new ActorException("Failed to journal message", journalError));
+                return;
+            }
+
+            long sequenceNumber = append.join();
+            String sender = getCurrentSenderActorId();
+            AtomicBoolean abandoned = new AtomicBoolean();
+            try {
+                Throwable error = await(executeWithRetry(() -> handle(message, sequenceNumber, sender, abandoned)));
+                if (error != null) {
+                    logger.error("Error processing message in actor {} after retries", actorId, error);
+                    messageFailed(message, error, error);
+                }
+            } finally {
+                abandoned.set(true);
+            }
+
+            metrics.messageProcessed(System.nanoTime() - startTime);
+
+            // Async truncation mode: trigger occasional cleanup in the background
+            maybeRunAsyncTruncation();
+        } catch (InterruptedException e) {
+            // The actor is being stopped. If the message is in the journal, recovery will replay it.
+            logger.debug("Actor {} stopped before it finished a message", actorId);
+            Thread.currentThread().interrupt();
+        } catch (RuntimeException e) {
+            // Thrown by the journal or retry strategy itself
+            logger.error("Error processing message in actor {}", actorId, e);
+            messageFailed(message, e, e);
         }
-
-        // Record that a message was received
-        metrics.messageReceived();
-        long startTime = System.nanoTime();
-
-        // Capture the sender context before async processing
-        // This is critical because the parent Actor class will clear the sender context
-        // after receive() returns, but our processing happens asynchronously
-        String capturedSender = getCurrentSenderActorId();
-
-        // First, journal the message
-        messageJournal.append(actorId, message)
-            .thenAccept(sequenceNumber -> {
-                // Use retry strategy for message processing
-                executeWithRetry(() -> {
-                    CompletableFuture<Void> future = new CompletableFuture<>();
-                    try {
-                        // Set the async sender context for this processing thread
-                        // This allows getSender() to work correctly in async processing
-                        asyncSenderContext.set(capturedSender);
-                        // The journal may run this on a thread it shares between actors
-                        boolean previousSends = MailboxProcessor.enterNonBlockingSends();
-
-                        try {
-                            // Process the message and update the state
-                            State currentStateValue = currentState.get();
-                            State newState = processMessage(currentStateValue, message);
-
-                            // Update the last processed sequence number
-                            lastProcessedSequence.set(sequenceNumber);
-
-                            // Only update and persist if the state has changed
-                            if (!Objects.equals(newState, currentStateValue)) {
-                                currentState.set(newState);
-                                stateChanged = true;
-                                changesSinceLastSnapshot++;
-
-                                // Record state change in metrics
-                                metrics.stateChanged();
-
-                                // Take snapshots using adaptive strategy
-                                long now = System.currentTimeMillis();
-                                if (now - lastSnapshotTime > snapshotIntervalMs ||
-                                    changesSinceLastSnapshot >= changesBeforeSnapshot) {
-                                    takeSnapshot().thenRun(() -> {
-                                        stateChanged = false;
-                                        changesSinceLastSnapshot = 0;
-
-                                        // Record snapshot in metrics
-                                        metrics.snapshotTaken();
-
-                                        // Automatic truncation in sync mode for truncation-capable journals
-                                        if (messageJournal instanceof TruncationCapableJournal &&
-                                                truncationConfig != null &&
-                                                truncationConfig.getMode() == PersistenceTruncationMode.SYNC_ON_SNAPSHOT) {
-                                            long snapshotSeq = lastProcessedSequence.get();
-                                            if (snapshotSeq >= 0) {
-                                                long retainBehind = truncationConfig.getRetainMessagesBehindSnapshot();
-                                                long cutoff = snapshotSeq - retainBehind;
-                                                if (cutoff > 0) {
-                                                    messageJournal.truncateBefore(actorId, cutoff);
-                                                }
-                                            }
-                                        }
-                                    });
-                                    lastSnapshotTime = now;
-                                }
-                            }
-
-                            future.complete(null);
-                        } catch (Exception e) {
-                            future.completeExceptionally(e);
-                        } finally {
-                            // Clear the async sender context after processing
-                            asyncSenderContext.remove();
-                            MailboxProcessor.exitNonBlockingSends(previousSends);
-                        }
-                    } catch (Exception e) {
-                        future.completeExceptionally(e);
-                    }
-                    return future;
-                }).exceptionally(e -> {
-                    logger.error("Error processing message in actor {} after retries", actorId, e);
-                    errorHook.accept(e);
-                    runActorCode(() -> handleException(message, e));
-                    metrics.errorOccurred();
-                    return null;
-                });
-                
-                // Record message processing time
-                long processingTime = System.nanoTime() - startTime;
-                metrics.messageProcessed(processingTime);
-
-                // Async truncation mode: trigger occasional cleanup in the background
-                maybeRunAsyncTruncation();
-            })
-            .exceptionally(e -> {
-                logger.error("Error journaling message for actor {}", actorId, e);
-                errorHook.accept(e);
-                runActorCode(() -> handleException(message, new ActorException("Failed to journal message", e)));
-                metrics.errorOccurred();
-                return null;
-            });
     }
 
     /**
-     * Runs actor code on a thread other than the mailbox loop, with the loop's rule that sends never
-     * wait for space in a mailbox.
+     * Waits for a future on the actor's thread.
+     *
+     * @return the future's failure, or null if it succeeded
+     * @throws InterruptedException if the actor was stopped
      */
-    private static void runActorCode(Runnable code) {
-        boolean previous = MailboxProcessor.enterNonBlockingSends();
+    private Throwable await(CompletableFuture<?> future) throws InterruptedException {
+        CompletableFuture<Throwable> outcome = future.handle((value, error) -> error);
+        while (true) {
+            try {
+                return outcome.get(WAIT_SLICE_MS, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException e) {
+                // A handler can swallow the interrupt that stop() sends, and a stopped actor's
+                // executor never runs its retries, so do not rely on either
+                if (!isRunning()) {
+                    throw new InterruptedException("Actor " + actorId + " stopped");
+                }
+            } catch (ExecutionException e) {
+                return e.getCause();
+            }
+        }
+    }
+
+    /** Reports a failed message to the error hook and to supervision. */
+    private void messageFailed(Message message, Throwable error, Throwable reported) {
+        metrics.errorOccurred();
         try {
-            code.run();
+            errorHook.accept(error);
+            handleException(message, reported);
+        } catch (RuntimeException e) {
+            // Not rethrown: the mailbox loop would hand the message to supervision a second time
+            logger.error("Error handling a failure in actor {}", actorId, e);
+        }
+    }
+
+    /**
+     * Runs one attempt at handling a message: the first on the actor's thread, retries on the
+     * persistence executor while the actor's thread waits.
+     */
+    private CompletableFuture<Void> handle(Message message, long sequenceNumber, String sender,
+                                           AtomicBoolean abandoned) {
+        processingLock.lock();
+        boolean previousSends = MailboxProcessor.enterNonBlockingSends();
+        String previousActor = getCurrentExecutingActor();
+        setCurrentExecutingActor(actorId);
+        asyncSenderContext.set(sender);
+        try {
+            if (abandoned.get()) {
+                throw new CancellationException("Actor " + actorId + " no longer waits for this message");
+            }
+            State oldState = currentState.get();
+            State newState = processMessage(oldState, message);
+            boolean changed = !Objects.equals(newState, oldState);
+            synchronized (stateLock) {
+                if (changed) {
+                    currentState.set(newState);
+                }
+                lastProcessedSequence.set(sequenceNumber);
+            }
+
+            if (changed) {
+                stateChanged = true;
+                changesSinceLastSnapshot++;
+                metrics.stateChanged();
+
+                // Take snapshots using adaptive strategy
+                if (System.currentTimeMillis() - lastSnapshotTime > snapshotIntervalMs ||
+                        changesSinceLastSnapshot >= changesBeforeSnapshot) {
+                    takeSnapshotAndTruncate();
+                }
+            }
+            return CompletableFuture.completedFuture(null);
+        } catch (Exception e) {
+            return CompletableFuture.failedFuture(e);
         } finally {
-            MailboxProcessor.exitNonBlockingSends(previous);
+            asyncSenderContext.remove();
+            if (previousActor != null) {
+                setCurrentExecutingActor(previousActor);
+            } else {
+                clearCurrentExecutingActor();
+            }
+            MailboxProcessor.exitNonBlockingSends(previousSends);
+            processingLock.unlock();
         }
     }
 
@@ -748,8 +773,8 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
 
     /**
      * Overrides the base Actor's getSender() to use asyncSenderContext instead of senderContext.
-     * This is necessary because StatefulActor processes messages asynchronously, and the parent's
-     * senderContext ThreadLocal would be cleared before async processing completes.
+     * This is necessary because retries run on the persistence executor, where the parent's
+     * senderContext ThreadLocal is not set.
      * 
      * @return An Optional containing the PID of the sender, or empty if no sender context
      */
@@ -784,27 +809,7 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
             // Record state change in metrics
             metrics.stateChanged();
             
-            return takeSnapshot().thenRun(() -> {
-                stateChanged = false;
-                changesSinceLastSnapshot = 0;
-                
-                // Record snapshot in metrics
-                metrics.snapshotTaken();
-
-                // Automatic truncation in sync mode for truncation-capable journals
-                if (messageJournal instanceof TruncationCapableJournal &&
-                        truncationConfig != null &&
-                        truncationConfig.getMode() == PersistenceTruncationMode.SYNC_ON_SNAPSHOT) {
-                    long snapshotSeq = lastProcessedSequence.get();
-                    if (snapshotSeq >= 0) {
-                        long retainBehind = truncationConfig.getRetainMessagesBehindSnapshot();
-                        long cutoff = snapshotSeq - retainBehind;
-                        if (cutoff > 0) {
-                            messageJournal.truncateBefore(actorId, cutoff);
-                        }
-                    }
-                }
-            });
+            return takeSnapshotAndTruncate();
         }
         return CompletableFuture.completedFuture(null);
     }
@@ -1079,28 +1084,68 @@ public abstract class StatefulActor<State, Message> extends Actor<Message> {
      * @return A CompletableFuture that completes when the snapshot has been taken
      */
     private CompletableFuture<Void> takeSnapshot() {
+        return saveSnapshot().thenAccept(sequence -> { });
+    }
+
+    /**
+     * Takes a snapshot and, in sync truncation mode, removes the journal entries it covers.
+     */
+    private CompletableFuture<Void> takeSnapshotAndTruncate() {
+        // Reset now, not when the snapshot completes: later changes are not part of it
+        stateChanged = false;
+        changesSinceLastSnapshot = 0;
+        lastSnapshotTime = System.currentTimeMillis();
+
+        return saveSnapshot().thenAccept(sequence -> {
+            if (sequence.isEmpty()) {
+                stateChanged = true;
+                return;
+            }
+            // Automatic truncation in sync mode for truncation-capable journals. Only up to the
+            // snapshot: messages handled since then are not in it.
+            if (messageJournal instanceof TruncationCapableJournal &&
+                    truncationConfig != null &&
+                    truncationConfig.getMode() == PersistenceTruncationMode.SYNC_ON_SNAPSHOT) {
+                long cutoff = sequence.getAsLong() - truncationConfig.getRetainMessagesBehindSnapshot();
+                if (cutoff > 0) {
+                    messageJournal.truncateBefore(actorId, cutoff);
+                }
+            }
+        });
+    }
+
+    /**
+     * Saves the current state.
+     *
+     * @return the sequence number of the last message in the snapshot, or empty if none was saved
+     */
+    private CompletableFuture<OptionalLong> saveSnapshot() {
         if (!stateInitialized) {
-            return CompletableFuture.completedFuture(null);
+            return CompletableFuture.completedFuture(OptionalLong.empty());
         }
-        
-        State state = currentState.get();
+
+        State state;
+        long sequence;
+        synchronized (stateLock) {
+            state = currentState.get();
+            sequence = lastProcessedSequence.get();
+        }
         if (state == null) {
             logger.debug("Not taking snapshot for actor {} because state is null", actorId);
-            return CompletableFuture.completedFuture(null);
+            return CompletableFuture.completedFuture(OptionalLong.empty());
         }
-        
-        long sequence = lastProcessedSequence.get();
+
         logger.debug("Taking snapshot for actor {} at sequence {}", actorId, sequence);
-        
         return snapshotStore.saveSnapshot(actorId, state, sequence)
-                .thenRun(() -> {
+                .thenApply(v -> {
                     logger.debug("Snapshot taken for actor {} at sequence {}", actorId, sequence);
                     metrics.snapshotTaken();
+                    return OptionalLong.of(sequence);
                 })
                 .exceptionally(e -> {
                     logger.error("Error taking snapshot for actor {}", actorId, e);
                     metrics.errorOccurred();
-                    return null;
+                    return OptionalLong.empty();
                 });
     }
 
