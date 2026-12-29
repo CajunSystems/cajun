@@ -38,6 +38,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   actor ID.
 - **An `ESCALATE` → parent-`RESTART` left two threads processing one mailbox**, and a self-`RESTART`
   could reorder messages or deadlock on a full mailbox.
+- **LMDB journals could not be read back, and entries were overwritten** (#41). Sequence numbers got
+  stuck at 10, or started again from 0 when actors shared a store, so recovery ignored the journal.
+  Snapshots after sequence 9 could also be passed over for an older one.
+  - LMDB records now use a new key format. After upgrading, an actor's most recent old snapshot is
+    still used. Its old journal entries are not replayed, because some may have been overwritten.
+  - Older versions cannot read records written by this one.
 
 ## [0.7.2] - 2026-07-25
 

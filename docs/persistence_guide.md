@@ -60,7 +60,7 @@ PersistenceProviderRegistry.register("default", provider);
 // Create stateful actor with persistence
 Pid actor = system.statefulActorOf(MyHandler.class, initialState)
     .withPersistence(
-        provider.createMessageJournal("my-actor"),
+        provider.createBatchedMessageJournal("my-actor"),
         provider.createSnapshotStore("my-actor")
     )
     .spawn();
@@ -119,6 +119,12 @@ Pid actor = system.statefulActorOf(MyHandler.class, initialState)
 ```
 
 #### Usage
+LMDB needs these JVM flags on Java 21:
+
+```
+--add-opens java.base/java.nio=ALL-UNNAMED --add-opens java.base/sun.nio.ch=ALL-UNNAMED
+```
+
 ```java
 import com.cajunsystems.persistence.lmdb.LmdbPersistenceProvider;
 import com.cajunsystems.persistence.PersistenceProviderRegistry;
@@ -132,7 +138,7 @@ PersistenceProviderRegistry.register("lmdb", provider);
 // Create stateful actor with LMDB persistence
 Pid actor = system.statefulActorOf(MyHandler.class, initialState)
     .withPersistence(
-        provider.createMessageJournal("my-actor"),
+        provider.createBatchedMessageJournal("my-actor"),
         provider.createSnapshotStore("my-actor")
     )
     .spawn();
@@ -421,12 +427,15 @@ Runtime.getRuntime().addShutdownHook(new Thread(() -> {
 
 #### LMDB Journals
 
-LMDB journals **do not require explicit cleanup** because:
-- LMDB uses a memory-mapped B+ tree with automatic space reuse
-- Old entries are reclaimed when they exceed snapshot retention
-- No file accumulation like filesystem journals
+Entries in an LMDB journal stay until you delete them, and count towards the map size. Automatic
+truncation does not cover LMDB. To delete entries that a snapshot already covers, call:
 
-However, you can still configure snapshot retention to bound storage:
+```java
+journal.truncateBefore("my-actor", snapshotSequenceNumber);
+```
+
+LMDB reuses the space, but the database file does not shrink. Old snapshots are deleted
+automatically. To change how many are kept:
 
 ```java
 LmdbSnapshotStore<State> snapshotStore =

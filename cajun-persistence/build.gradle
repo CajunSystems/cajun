@@ -62,7 +62,10 @@ dependencies {
 }
 
 tasks.named('test') {
-    jvmArgs(['--enable-preview'])
+    // lmdbjava reads the address of direct buffers
+    jvmArgs(['--enable-preview',
+             '--add-opens', 'java.base/java.nio=ALL-UNNAMED',
+             '--add-opens', 'java.base/sun.nio.ch=ALL-UNNAMED'])
     useJUnitPlatform {
         excludeTags 'performance'
     }
